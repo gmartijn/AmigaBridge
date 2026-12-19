@@ -1,0 +1,12 @@
+[Unit]
+Description=AmigaBridge boot-time transfer queue synchronization and writable USB mass storage
+After=local-fs.target smbd.service
+ConditionPathExists=/var/lib/amigabridge/setup.done
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/amigabridge publish
+TimeoutStartSec=45min
+ExecStop=/usr/local/sbin/amigabridge disconnect
+[Install]
+WantedBy=multi-user.target

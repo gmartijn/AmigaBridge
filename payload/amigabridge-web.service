@@ -1,0 +1,9 @@
+[Unit]
+Description=AmigaBridge local management dashboard (SSH tunnel)
+After=network.target
+[Service]
+ExecStart=/usr/local/sbin/amigabridge-web
+Restart=on-failure
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

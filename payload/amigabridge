@@ -1,0 +1,217 @@
+#!/usr/bin/python3
+"""AmigaBridge USB controller. Root-only; incoming SMB queue is separate from the writable USB disk."""
+import argparse, fcntl, hashlib, os, pathlib, shutil, subprocess, sys, tempfile, time
+
+DATA = pathlib.Path("/var/lib/amigabridge")
+STAGE = pathlib.Path("/srv/amigabridge/incoming")
+SENT = pathlib.Path("/srv/amigabridge/sent")
+IMAGE = DATA / "amiga.img"
+DIRTY = DATA / "publish-incomplete"
+SIZE = DATA / "size-gib"
+MOUNT = pathlib.Path("/run/amigabridge-mount")
+G = pathlib.Path("/sys/kernel/config/usb_gadget/amigabridge")
+LUN = G / "functions/mass_storage.usb0/lun.0"
+def run(*args, **kw):
+    return subprocess.run([str(x) for x in args], check=True, **kw)
+def write(path, value):
+    pathlib.Path(path).write_text(str(value) + "\n")
+def log(s):
+    print(s, flush=True)
+def detach():
+    if (G/"UDC").exists() and (G/"UDC").read_text().strip():
+        write(G/"UDC", "")
+        time.sleep(2)
+    if (LUN/"file").exists():
+        write(LUN/"file", "")
+def attach():
+    if DIRTY.exists() or not IMAGE.exists():
+        raise RuntimeError("Image not ready; sync from the incoming share first.")
+    if (G/"UDC").exists() and (G/"UDC").read_text().strip():
+        return
+    run("modprobe", "dwc2")
+    run("modprobe", "libcomposite")
+    base = G.parent
+    if not base.exists():
+        run("mount", "-t", "configfs", "none", "/sys/kernel/config")
+    G.mkdir(exist_ok=True)
+    for name,value in {"idVendor":"0x1d6b","idProduct":"0x0104","bcdDevice":"0x0100","bcdUSB":"0x0200"}.items():
+        write(G/name,value)
+    strings=G/"strings/0x409"
+    strings.mkdir(exist_ok=True)
+    write(strings/"manufacturer","AmigaBridge")
+    write(strings/"product","AmigaBridge USB Storage")
+    serial=pathlib.Path("/etc/machine-id").read_text().strip()[:16]
+    write(strings/"serialnumber",serial)
+    config=G/"configs/c.1"
+    config.mkdir(exist_ok=True)
+    (config/"strings/0x409").mkdir(exist_ok=True)
+    write(config/"strings/0x409/configuration","Mass Storage")
+    write(config/"bmAttributes","0x80")
+    write(config/"MaxPower","500")
+    (G/"functions/mass_storage.usb0").mkdir(exist_ok=True)
+    write(LUN/"removable","1")
+    write(LUN/"ro","0")
+    if (LUN/"nofua").exists(): write(LUN/"nofua","0")
+    write(LUN/"file",IMAGE)
+    link=config/"mass_storage.usb0"
+    if not link.is_symlink():
+        link.symlink_to(G/"functions/mass_storage.usb0")
+    u=[]
+    for _ in range(20):
+        u=sorted(pathlib.Path("/sys/class/udc").iterdir())
+        if u: break
+        time.sleep(1)
+    if not u:
+        raise RuntimeError("No USB device controller: check Pi model, config.txt and cable.")
+    write(G/"UDC",u[0].name)
+    log("USB connected (writable).")
+def loop(image=IMAGE):
+    return run("losetup","--find","--show","--offset","1048576",image,stdout=subprocess.PIPE,text=True).stdout.strip()
+def create_image():
+    size=int(SIZE.read_text().strip())*1024**3
+    if IMAGE.exists(): raise RuntimeError("Refusing to overwrite an existing writable image.")
+    if shutil.disk_usage(DATA).free < 2*1024**3:
+        raise RuntimeError("Insufficient SD card space.")
+    tmp=DATA/"amiga.img.new"
+    with tmp.open("wb") as f: f.truncate(size)
+    run("sfdisk","--no-reread","--no-tell-kernel",tmp,input="label: dos\nunit: sectors\n\nstart=2048, type=c\n",text=True)
+    dev=loop(tmp)
+    try: run("mkfs.vfat","-F","32","-n","AMIGABRIDGE",dev)
+    finally: run("losetup","-d",dev)
+    run("sync")
+    tmp.replace(IMAGE)
+    run("sync")
+def preflight():
+    total=0
+    for root,dirs,files in os.walk(STAGE,followlinks=False):
+        seen=set()
+        for name in dirs+files:
+            p=pathlib.Path(root)/name
+            if (p.is_symlink() or any(c in name for c in '<>:"/\\|?*') or
+                any(ord(c)<32 for c in name) or name.endswith((".", " ")) or
+                name.partition(".")[0].upper() in {"CON","PRN","AUX","NUL",*[f"COM{i}" for i in range(1,10)],*[f"LPT{i}" for i in range(1,10)]} or
+                name.casefold() in seen or len(name.encode("utf-16-le"))>510):
+                raise RuntimeError(f"Not FAT-compatible: {p.relative_to(STAGE)}")
+            seen.add(name.casefold())
+            if p.is_file():
+                n=p.stat().st_size
+                if n>=2**32: raise RuntimeError(f"File too large for FAT32: {p.relative_to(STAGE)}")
+                total+=n
+            elif not p.is_dir():
+                raise RuntimeError(f"Not a regular file: {p.relative_to(STAGE)}")
+    if total > int(SIZE.read_text())*1024**3 - 256*1024**2:
+        raise RuntimeError("Queue exceeds virtual USB capacity.")
+    if shutil.disk_usage(DATA).free < total + 256*1024**2:
+        raise RuntimeError("Not enough free SD space for queued files.")
+def digest(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024*1024),b""): h.update(chunk)
+    return h.hexdigest()
+def same(a,b):
+    return b.is_file() and a.stat().st_size==b.stat().st_size and digest(a)==digest(b)
+def target_for(src,dest):
+    """Existing contents never overwritten. Deterministic conflict name."""
+    if not dest.exists() or same(src,dest): return dest
+    stem=dest.stem[:100]; suffix=dest.suffix[:30]
+    key=digest(src)[:12]
+    for i in range(1000):
+        name=f"{stem}.pc-{key}"+(f"-{i}" if i else "")+suffix
+        candidate=dest.with_name(name)
+        if not candidate.exists() or same(src,candidate): return candidate
+    raise RuntimeError("Too many conflicting filenames.")
+def copy_one(src,dst):
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    final=target_for(src,dst)
+    if final.exists():
+        log(f"Already present: {final.relative_to(MOUNT)}")
+        return
+    if shutil.disk_usage(MOUNT).free < src.stat().st_size+64*1024**2:
+        raise RuntimeError("Virtual USB is full; free space on THEA1200 and retry.")
+    fd,tmp=tempfile.mkstemp(prefix=".ab-transfer-",dir=final.parent)
+    try:
+        with os.fdopen(fd,"wb") as out, src.open("rb") as inp:
+            shutil.copyfileobj(inp,out,1024*1024)
+            out.flush(); os.fsync(out.fileno())
+        os.replace(tmp,final)
+        log(f"Copied: {final.relative_to(MOUNT)}")
+    finally:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+def archive(src):
+    dest=SENT/src.relative_to(STAGE)
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    for directory in [dest.parent,*dest.parent.parents]:
+        if directory==SENT: break
+        shutil.chown(directory,user="amiga",group="amiga")
+        directory.chmod(0o770)
+    final=target_for(src,dest)
+    if final.exists(): src.unlink()
+    else: src.replace(final)
+def publish():
+    # USB host must be safely ejected first, except at boot when not exposed.
+    active=subprocess.run(["systemctl","is-active","--quiet","smbd"]).returncode==0
+    if active: run("systemctl","stop","smbd")
+    try:
+        preflight()
+        detach()
+        if not IMAGE.exists(): create_image()
+        dev=loop()
+        MOUNT.mkdir(exist_ok=True)
+        completed=[]
+        try:
+            DIRTY.touch()
+            run("sync")
+            # NEVER reformat an existing drive: it may contain THEA1200 saves.
+            if subprocess.run(["fsck.vfat","-n",dev]).returncode != 0:
+                raise RuntimeError("FAT32 check failed. USB stays disconnected; preserve the image and repair only after backup.")
+            run("mount","-t","vfat","-o","utf8,umask=077",dev,MOUNT)
+            try:
+                for root,dirs,files in os.walk(STAGE):
+                    for directory in sorted(dirs):
+                        (MOUNT/(pathlib.Path(root)/directory).relative_to(STAGE)).mkdir(parents=True,exist_ok=True)
+                    for name in sorted(files):
+                        src=pathlib.Path(root)/name
+                        copy_one(src,MOUNT/src.relative_to(STAGE))
+                        completed.append(src)
+                run("sync")
+            finally:
+                run("umount",MOUNT)
+            run("fsck.vfat","-n",dev)
+        finally:
+            run("losetup","-d",dev)
+        # Only dequeue after the FAT filesystem is successfully unmounted and checked.
+        for src in completed: archive(src)
+        for root,dirs,files in os.walk(STAGE,topdown=False):
+            if pathlib.Path(root)!=STAGE:
+                try: pathlib.Path(root).rmdir()
+                except OSError: pass
+        DIRTY.unlink(missing_ok=True)
+        run("sync")
+        attach()
+        log(f"Sync complete: {len(completed)} queued files processed.")
+    finally:
+        if active: run("systemctl","start","smbd")
+def status():
+    connected=(G/"UDC").exists() and bool((G/"UDC").read_text().strip())
+    print("USB: "+("connected (writable)" if connected else "disconnected"))
+    print("Image: "+("incomplete; publish required" if DIRTY.exists() else "ready" if IMAGE.exists() else "not created"))
+    if SIZE.exists(): print("Virtual capacity: "+SIZE.read_text().strip()+" GiB")
+    print("Queued files: "+str(sum(len(files) for _,_,files in os.walk(STAGE))))
+    print("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command",choices=["publish","connect","disconnect","status","shutdown"])
+    arg=parser.parse_args().command
+    if os.geteuid()!=0: sys.exit("Run using sudo.")
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if arg=="status": status(); return
+    with open("/run/lock/amigabridge.lock","w") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: sys.exit("Another operation is running.")
+        if arg=="publish": publish()
+        elif arg=="connect": attach()
+        elif arg=="disconnect": detach(); log("USB disconnected.")
+        elif arg=="shutdown": detach(); run("sync"); run("systemctl","poweroff","--no-block")
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print("ERROR:",e,file=sys.stderr); sys.exit(1)

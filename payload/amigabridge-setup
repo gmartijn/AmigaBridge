@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""First boot setup, safe to retry. Network credentials never printed."""
+import configparser, os, pathlib, re, subprocess, sys, time, shutil
+BOOT=pathlib.Path("/boot/firmware")
+CONFIG=BOOT/"amigabridge.ini"
+DATA=pathlib.Path("/var/lib/amigabridge")
+STATUS=BOOT/"amigabridge-status.txt"
+def run(*args, **kw): return subprocess.run([str(x) for x in args],check=True,**kw)
+def status(msg):
+    print(msg,flush=True)
+    STATUS.write_text(msg+"\n")
+    os.sync()
+def main():
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if (DATA/"setup.done").exists(): return
+    status("Configuring AmigaBridge. Do not remove power.")
+    c=configparser.ConfigParser(interpolation=None)
+    c.read(CONFIG,encoding="utf-8-sig")
+    s=c["setup"]
+    ssid=s["wifi_ssid"].strip()
+    wifi=s["wifi_password"]
+    pw=s["admin_password"]
+    country=s.get("country","NL").upper()
+    size=s.getint("usb_size_gib",24)
+    if not ssid or ssid=="YOUR_WIFI_NAME" or wifi=="YOUR_WIFI_PASSWORD" or not 8<=len(wifi)<=63:
+        raise RuntimeError("Edit amigabridge.ini with 2.4 GHz WPA2 Wi-Fi credentials.")
+    if pw=="CHOOSE_A_STRONG_PASSWORD" or len(pw)<12 or "\n" in pw or "\r" in pw:
+        raise RuntimeError("Choose an admin password of at least 12 characters.")
+    if not re.fullmatch("[A-Z]{2}",country) or not 4<=size<=28:
+        raise RuntimeError("Invalid country or USB size (4 to 28 GiB).")
+    # Reserve space for the staging folder, image, and Linux overhead.
+    if shutil.disk_usage("/").total < (2*size+4)*1024**3:
+        raise RuntimeError("SD card not expanded or too small; use a larger card or lower usb_size_gib.")
+    subprocess.run(["raspi-config","nonint","do_wifi_country",country],check=False)
+    subprocess.run(["rfkill","unblock","wifi"],check=False)
+    run("hostnamectl","set-hostname","amigabridge")
+    hosts=pathlib.Path("/etc/hosts")
+    hosts.write_text(re.sub(r"(?m)^127\.0\.1\.1\s+.*$", "127.0.1.1\tamigabridge", hosts.read_text()))
+    if subprocess.run(["id","amiga"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+        run("useradd","-m","-s","/bin/bash","-G","sudo","amiga")
+    run("chpasswd",input=f"amiga:{pw}\n",text=True)
+    # Keep the pre-existing pi account locked; no default password.
+    run("passwd","-l","pi",stdout=subprocess.DEVNULL)
+    run("systemctl","enable","--now","ssh.service")
+    status("Connecting to Wi-Fi. If this persists, check your Wi-Fi details.")
+    run("nmcli","radio","wifi","on")
+    # Reuse the saved profile on retry if it already connects; replace it if needed.
+    for _ in range(5):
+        if subprocess.run(["nmcli","--wait","20","device","wifi","connect",ssid,"password",wifi,"ifname","wlan0"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:
+            break
+        time.sleep(5)
+    else: raise RuntimeError("Wi-Fi connection failed. Check SSID/password and 2.4 GHz coverage.")
+    status("Wi-Fi connected. Installing Samba packages (Internet required; several minutes).")
+    env=dict(os.environ,DEBIAN_FRONTEND="noninteractive")
+    run("apt-get","-o","Acquire::Retries=3","update",env=env)
+    run("apt-get","-y","--no-install-recommends","install","samba","rsync","dosfstools","openssl",env=env)
+    run("systemctl","stop","smbd.service")
+    run("systemctl","disable","--now","nmbd.service")
+    for share in ("incoming","sent"):
+        stage=pathlib.Path("/srv/amigabridge")/share
+        stage.mkdir(parents=True,exist_ok=True)
+        run("chown","amiga:amiga",stage)
+        stage.chmod(0o770)
+    smb=pathlib.Path("/etc/samba/smb.conf")
+    smb.write_text("""[global]
+   server role = standalone server
+   workgroup = WORKGROUP
+   server min protocol = SMB2
+   map to guest = Never
+   smb ports = 445
+   load printers = no
+   printing = bsd
+   printcap name = /dev/null
+   disable spoolss = yes
+[incoming]
+   path = /srv/amigabridge/incoming
+   valid users = amiga
+   guest ok = no
+   read only = no
+   browseable = yes
+   create mask = 0660
+   directory mask = 0770
+   force user = amiga
+   follow symlinks = no
+[sent]
+   path = /srv/amigabridge/sent
+   valid users = amiga
+   guest ok = no
+   read only = no
+   browseable = yes
+   create mask = 0660
+   directory mask = 0770
+   force user = amiga
+   follow symlinks = no
+""")
+    run("testparm","-s",stdout=subprocess.DEVNULL)
+    run("smbpasswd","-a","-s","amiga",input=pw+"\n"+pw+"\n",text=True,stdout=subprocess.DEVNULL)
+    (DATA/"size-gib").write_text(str(size)+"\n")
+    status("Creating the virtual FAT32 USB drive. Please wait.")
+    run("/usr/local/sbin/amigabridge","publish")
+    run("systemctl","enable","--now","smbd.service")
+    run("systemctl","enable","amigabridge-usb.service","amigabridge-web.service")
+    run("systemctl","start","amigabridge-web.service")
+    (DATA/"setup.done").touch()
+    CONFIG.unlink(missing_ok=True)
+    status("READY: \\\\amigabridge\\incoming | SSH: amiga@amigabridge.local | Web via SSH tunnel: http://localhost:8080")
+    log=DATA/"setup.done"
+    os.sync()
+if __name__=="__main__":
+    try: main()
+    except (subprocess.CalledProcessError,KeyError,ValueError,RuntimeError,OSError) as exc:
+        # Never disclose command arguments (nmcli and passwords).
+        msg=str(exc) if isinstance(exc,RuntimeError) else "Setup failed. Check Wi-Fi, Internet, SD size and journalctl -u amigabridge-setup."
+        status(msg)
+        sys.exit(1)
