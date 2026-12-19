@@ -1,0 +1,13 @@
+# Build artifacts / raw disk images
+dist/
+*.img
+*.img.xz
+*.ext4
+*.img.gz
+# Locally populated credentials; only the .example is tracked.
+amigabridge.ini
+**/amigabridge.ini
+# Python
+__pycache__/
+*.pyc
+.venv/

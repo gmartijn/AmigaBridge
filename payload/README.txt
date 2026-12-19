@@ -1,0 +1,91 @@
+AMIGABRIDGE v1.1 – HEADLESS SETUP, WRITABLE USB
+For Raspberry Pi Zero W or Zero 2 W and THEA1200
+
+BUILD: Raspberry Pi OS Bookworm Lite 32-bit, official 2026-12-18 release.
+Custom experimental image; not a Retro Games or Raspberry Pi product.
+Source image SHA256: d871a558effbe213200fa4b65d393657768c30a77e363a83033391d76f31de96
+
+INSTALL
+1. Download AmigaBridge_v1.1.img.xz and use Raspberry Pi Imager:
+   Choose Device > Raspberry Pi Zero W; OS > Use custom > select the file
+   (decompress .xz first if your flashing app does not support it). Skip
+   Imager's OS customisation; this image uses its own configuration.
+   Select your 64 GB microSD carefully. Flashing erases the entire card.
+2. Remove and reinsert the microSD into your PC. Open bootfs and edit
+   amigabridge.ini using a plain-text editor. Enter your own 2.4 GHz WPA2
+   Wi-Fi SSID/password and a strong admin password (at least 12 chars).
+   Save EXACTLY as amigabridge.ini (not .ini.txt). Country NL by default.
+   Choose usb_size_gib=24 for 64 GB, 10 for 32 GB. Do not send credentials
+   to anyone. The file is deleted after successful provisioning, but deleted
+   FAT files may be recoverable; keep the card secure.
+3. Insert the card into the Pi; connect a USB-A to micro-USB DATA cable from
+   THEA1200 to the Pi port marked USB, not PWR IN. Do not attach a second
+   power source with an ordinary cable. THEA1200's available USB power is
+   not verified; if the Pi reboots, loses Wi-Fi or disconnects repeatedly,
+   use an appropriate powered hub or isolated external power arrangement.
+4. Switch on THEA1200. First boot expands the SD; it may reboot. Allow 10-30
+   minutes or more on Zero W and Internet access for the automatic Samba
+   installation. Do not interrupt power. The virtual writable USB appears
+   when installation finishes.
+5. On the same LAN, open Windows Explorer: \\amigabridge\incoming
+   If name resolution fails try \\amigabridge.local\incoming or use the IP
+   given by your router. Mac Finder > Go > Connect to Server:
+   smb://amigabridge.local/incoming. Username amiga, your admin password.
+   SSH: ssh amiga@amigabridge.local (or the Pi's IP).
+6. Copy files to incoming. At every Pi boot, it checks the virtual FAT32
+   disk and transfers queued files before presenting it to THEA1200.
+   To sync without rebooting, finish all SMB file transfers, safely eject
+   the USB drive on THEA1200 (exit any running game using it) and run:
+     sudo amigabridge publish
+   Samba is temporarily stopped during transfer. If the destination already
+   contains a different file of the same name, a new .pc-HASH filename is
+   used; existing Amiga files are never overwritten or deleted. Identical
+   files are not recopied. Successfully transferred files move to:
+     \\amigabridge\sent
+   You can delete sent archive files when you no longer need them.
+   The incoming share is a transfer queue, NOT a live view of Amiga saves.
+   No reverse sync: files created by THEA1200 remain on the virtual disk.
+   Do not use Workbench's live System/Work drives on this virtual USB.
+
+WEB MANAGEMENT (optional, via encrypted SSH tunnel, LAN-only SMB)
+On your PC run (PowerShell/Terminal):
+  ssh -L 8080:127.0.0.1:8080 amiga@amigabridge.local
+Keep that terminal open, then navigate to http://localhost:8080/
+The dashboard lets you sync, disconnect/connect, view status, shut down.
+The management HTTP server listens only on the Pi's loopback interface.
+Do not expose SSH or SMB on the public Internet. Use only a trusted LAN.
+
+COMMANDS (over SSH):
+  sudo amigabridge status
+  sudo amigabridge publish
+  sudo amigabridge disconnect
+  sudo amigabridge connect
+  sudo amigabridge shutdown
+  sudo journalctl -u amigabridge-setup -b --no-pager
+  sudo journalctl -u amigabridge-usb -b --no-pager
+  sudo systemctl restart amigabridge-setup
+When finished, safely eject from THEA1200 and use the shutdown command.
+Wait until Pi activity stops before turning off THEA1200. Unexpected power
+loss risks corrupting the OS, queue and writable FAT32 image. This version
+uses ext4 journaling and a dirty marker, not a read-only OS.
+If FAT32 check fails, the drive stays disconnected; the original image
+at /var/lib/amigabridge/amiga.img is preserved. Back it up before using FAT
+repair tools. Do not reflash until you have backed up Amiga-side saves and
+PC files. Never mount this image while the USB gadget is connected.
+If a transfer is interrupted, the next startup retries if the filesystem
+passes its check; no existing image will be reformatted automatically.
+FAT32 cannot store files >=4 GiB or certain filenames. Empty/invalid queues
+or conflicts may require manual intervention; see the service logs.
+If the USB drive never appears, restart the THEA1200 after first setup.
+Actual USB enumeration, boot, writable Amiga compatibility and power
+sufficiency have not been validated on physical hardware.
+
+TROUBLESHOOTING
+If SSH is unavailable after 30 min, safely power down if possible, then
+reinsert the SD card into the PC and read amigabridge-status.txt in bootfs.
+Check Wi-Fi configuration and network access. The setup retries automatically.
+If setup hasn't completed the original ini remains; correct it and reboot.
+If the ini was deleted and you need to change Wi-Fi later, use SSH/nmcli
+or reflash (which erases files; back up the share and USB image first).
+If Windows says drive must be formatted after flashing, CANCEL; Windows
+does not understand the Linux partition. Edit only the FAT bootfs partition.

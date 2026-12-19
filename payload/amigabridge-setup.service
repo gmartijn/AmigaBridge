@@ -1,0 +1,13 @@
+[Unit]
+Description=AmigaBridge first-boot provisioning
+After=NetworkManager.service local-fs.target
+Wants=NetworkManager.service
+ConditionPathExists=!/var/lib/amigabridge/setup.done
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/amigabridge-setup
+TimeoutStartSec=45min
+Restart=on-failure
+RestartSec=90
+[Install]
+WantedBy=multi-user.target
