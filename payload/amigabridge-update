@@ -1,0 +1,242 @@
+#!/usr/bin/python3
+"""Install application-only fast-forward updates from AmigaBridge's main branch."""
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+URL = "https://github.com/gmartijn/AmigaBridge.git"
+DATA = Path("/var/lib/amigabridge")
+STATE = DATA / "update-status.json"
+UPDATES = DATA / "updates"
+CACHE = UPDATES / "source.git"
+INSTALLED = UPDATES / "installed-sha"
+ROLLBACK = UPDATES / "rollback"
+PENDING = UPDATES / "pending.json"
+USB_LOCK = Path("/run/lock/amigabridge.lock")
+UPDATE_LOCK = Path("/run/lock/amigabridge-update.lock")
+FILES = {
+    **{f"payload/{name}": (Path("/usr/local/sbin") / name, 0o755)
+       for name in ("amigabridge", "amigabridge-setup", "amigabridge-web", "amigabridge-webctl", "amigabridge-update", "amigabridge-ftpctl")},
+    **{f"payload/{name}": (Path("/etc/systemd/system") / name, 0o644)
+       for name in ("amigabridge-setup.service", "amigabridge-usb.service",
+                    "amigabridge-web.service", "amigabridge-web-lan.service",
+                    "amigabridge-update.service", "amigabridge-update.timer", "amigabridge-ftp.service")},
+}
+WEB = "amigabridge-web.service"
+LAN = "amigabridge-web-lan.service"
+
+
+def atomic(path, content, mode=0o600):
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symbolic link: {path}")
+    fd, temp = tempfile.mkstemp(prefix=".amigabridge-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def remove_pending():
+    PENDING.unlink()
+    fd = os.open(PENDING.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def installed():
+    if not INSTALLED.exists():
+        return ""
+    sha = INSTALLED.read_text().strip()
+    if not valid_sha(sha):
+        raise RuntimeError("Invalid installed commit record")
+    return sha
+
+
+def valid_sha(sha):
+    return bool(re.fullmatch(r"[0-9a-f]{40}", sha))
+
+
+def report(state, message, available=""):
+    try:
+        current = installed()
+    except Exception:
+        current = ""
+    record = dict(state=state, message=str(message)[:1000], installed_sha=current,
+                  available_sha=available, checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+    atomic(STATE, (json.dumps(record) + "\n").encode())
+    print(message, flush=True)
+
+
+def git(*args, check=True):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(
+        ["git", "-C", str(CACHE), "-c", "http.sslVerify=true", "-c", "http.followRedirects=false",
+         "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", *args],
+        env=env, capture_output=True, check=check, timeout=180)
+
+
+def fetch():
+    if not CACHE.exists():
+        CACHE.mkdir(mode=0o700)
+        git("init", "--bare")
+    git("fetch", "--no-tags", "--no-recurse-submodules", URL, "refs/heads/main")
+    sha = git("rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.decode().strip()
+    if not valid_sha(sha):
+        raise RuntimeError("Invalid remote commit")
+    old = installed()
+    if old and old != sha and git("merge-base", "--is-ancestor", old, sha, check=False).returncode:
+        raise RuntimeError("Git history changed; refusing a non-fast-forward update")
+    return sha
+
+
+def candidate(sha):
+    result = {}
+    for source, (dest, mode) in FILES.items():
+        listing = git("ls-tree", sha, "--", source).stdout.decode().strip()
+        if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]{40}\t" + re.escape(source), listing):
+            raise RuntimeError(f"Missing or non-regular payload: {source}")
+        data = git("show", f"{sha}:{source}").stdout
+        if not data or len(data) > 1024 * 1024 or b"\0" in data:
+            raise RuntimeError(f"Invalid payload: {source}")
+        if mode == 0o755:
+            compile(data, source, "exec")
+        elif not data.startswith(b"[Unit]"):
+            raise RuntimeError(f"Invalid unit: {source}")
+        result[source] = data
+    return result
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", *args], check=check, timeout=60, capture_output=True)
+
+
+def active(unit):
+    return systemctl("is-active", "--quiet", unit, check=False).returncode == 0
+
+
+def restart_web(was):
+    systemctl("daemon-reload")
+    if was.get(WEB):
+        systemctl("restart", WEB)
+        if not active(WEB):
+            raise RuntimeError("Dashboard failed to restart")
+    if was.get(LAN):
+        systemctl("restart", LAN)
+        if not active(LAN):
+            raise RuntimeError("LAN gateway failed to restart")
+
+
+def snapshot():
+    if ROLLBACK.exists():
+        shutil.rmtree(ROLLBACK)
+    ROLLBACK.mkdir(mode=0o700)
+    original = {}
+    for source, (dest, _) in FILES.items():
+        if dest.exists() or dest.is_symlink():
+            st = dest.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"Not a regular installed file: {dest}")
+            atomic(ROLLBACK / dest.name, dest.read_bytes(), 0o600)
+            original[source] = stat.S_IMODE(st.st_mode)
+        else:
+            original[source] = None
+    record = {"original": original, "was": {WEB: active(WEB), LAN: active(LAN)}, "old": installed()}
+    atomic(PENDING, json.dumps(record).encode())
+    return record
+
+
+def recover():
+    if not PENDING.exists():
+        return
+    record = json.loads(PENDING.read_text())
+    for source, mode in record["original"].items():
+        dest, _ = FILES[source]
+        if mode is None:
+            dest.unlink(missing_ok=True)
+        else:
+            atomic(dest, (ROLLBACK / dest.name).read_bytes(), mode)
+    if record["old"]:
+        atomic(INSTALLED, (record["old"] + "\n").encode())
+    else:
+        INSTALLED.unlink(missing_ok=True)
+    restart_web(record["was"])
+    remove_pending()
+    shutil.rmtree(ROLLBACK)
+
+
+def install(sha, files):
+    record = snapshot()
+    try:
+        for source, data in files.items():
+            dest, mode = FILES[source]
+            atomic(dest, data, mode)
+        restart_web(record["was"])
+        atomic(INSTALLED, (sha + "\n").encode())
+        remove_pending()
+    except BaseException:
+        recover()
+        raise
+    shutil.rmtree(ROLLBACK)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("Run using sudo.")
+    if not (DATA / "setup.done").exists():
+        sys.exit("Complete first-boot setup before updating.")
+    os.umask(0o077)
+    UPDATES.mkdir(mode=0o700, exist_ok=True)
+    UPDATES.chmod(0o700)
+    with UPDATE_LOCK.open("a") as updater:
+        try:
+            fcntl.flock(updater, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("An update is already running.")
+            return
+        sha = ""
+        try:
+            if PENDING.exists():
+                with USB_LOCK.open("a") as guard:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    recover()
+            report("checking", "Checking GitHub for updates")
+            sha = fetch()
+            if sha == installed():
+                report("current", "Already up to date", sha)
+                return
+            files = candidate(sha)
+            with USB_LOCK.open("a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                install(sha, files)
+            report("updated", "Update installed; USB and stored files were left untouched", sha)
+        except BlockingIOError:
+            report("deferred", "USB operation in progress; update deferred until next check", sha)
+        except Exception as exc:
+            report("failed", f"Update failed: {exc}", sha)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
