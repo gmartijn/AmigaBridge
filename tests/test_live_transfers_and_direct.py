@@ -124,6 +124,30 @@ class DirectTests(unittest.TestCase):
         self.assertLess(events.index(("fsck.vfat","-a","-V","/dev/loop7")),events.index(("losetup","-d","/dev/loop7")))
         self.assertLess(events.index(("losetup","-d","/dev/loop7")),events.index(("verify_and_end",)))
 
+    def test_explicit_skip_backup_still_verifies_and_requires_offline(self):
+        self.marker.touch()
+        def execute(args,**kw):
+            if args[0]=="fsck.vfat": return subprocess.CompletedProcess(args,1)
+            return subprocess.CompletedProcess(args,0,"inactive\n","")
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run") as run,patch.object(bridge.subprocess,"run",side_effect=execute),patch.object(bridge,"attach") as attach,patch.object(bridge.shutil,"disk_usage",side_effect=AssertionError("Skip must not check backup space")):
+            with self.assertRaisesRegex(RuntimeError,"FAT32 check failed"):
+                bridge.direct_repair(skip_backup=True)
+            attach.assert_not_called()
+            self.assertFalse(any(c.args[0]=="cp" for c in run.call_args_list))
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(list(self.root.glob("fat32-recovery-*")))
+        self.mounted=True
+        with patch.object(bridge,"loop") as loop:
+            with self.assertRaisesRegex(RuntimeError,"still in use"):
+                bridge.direct_repair(skip_backup=True)
+            loop.assert_not_called()
+
+    def test_skip_backup_rejected_for_unrelated_command(self):
+        with patch.object(bridge.sys,"argv",["amigabridge","connect","--skip-backup"]),patch.object(bridge,"attach") as attach:
+            with self.assertRaises(SystemExit) as exc: bridge.main()
+            self.assertEqual(exc.exception.code,2)
+            attach.assert_not_called()
+
     def test_direct_repair_refuses_busy_image(self):
         self.marker.touch()
         self.mounted=True
