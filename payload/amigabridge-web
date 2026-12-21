@@ -161,7 +161,7 @@ def direct_panel(mode,idle=None):
     if mode=="queue":
         return '<p class="note">FTP uploads go into the incoming queue in USB mode.</p>'+(idle_panel(idle) if idle.get("phase")=="returned" else "")
     if mode=="recovery":
-        return (idle_panel(idle) if idle.get("phase")=="returning" else '<p class="failure"><strong>Direct FTP recovery required.</strong> USB stays disconnected until the disk is checked and Direct FTP is safely ended.</p><p class="note">If End Direct FTP reports a FAT32 check failure, use SSH and run <code>sudo amigabridge direct-repair</code> after finishing all transfers. This saves a separate backup before attempting repair and only reconnects after a clean check. Allow several minutes and keep power connected.</p>'+idle_panel(idle))
+        return (idle_panel(idle) if idle.get("phase")=="returning" else '<p class="failure"><strong>Direct FTP recovery required.</strong> USB stays disconnected until the disk is checked and Direct FTP is safely ended.</p><p class="note">If End Direct FTP reports a FAT32 check failure, use SSH and run <code>sudo amigabridge direct-repair</code> after finishing all transfers. This saves a separate backup before attempting repair and only reconnects after a clean check. Allow several minutes and keep power connected. If you have an existing backup or accept the risk of file loss, <code>sudo amigabridge direct-repair --skip-backup</code> skips the new copy; integrity checks still apply.</p>'+idle_panel(idle))
     rows=""
     for name,writer in open_writers(DIRECT_MOUNT).items():
         try:
