@@ -111,6 +111,7 @@ class FTPTests(unittest.TestCase):
         entry = ftp.wifi_address(self.info("192.168.1.23"))
         config = ftp.config(entry)
         for setting in ("anonymous_enable=NO","chroot_local_user=YES",
+                        "max_clients=8","max_per_ip=6",
                         "ssl_enable=NO","listen_address=192.168.1.23",
                         "userlist_deny=NO","local_root=/srv/amigabridge",
                         "pasv_promiscuous=NO","port_promiscuous=NO"):
