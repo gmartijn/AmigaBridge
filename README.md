@@ -253,7 +253,50 @@ sudo amigabridge connect
 
 On Windows, open **Device Manager** to check for USB mass storage or an unknown USB device, then open Disk Management (Win+R, `diskmgmt.msc`). Look for a disk named **AMIGABRIDGE** or a FAT32 volume without a drive letter. Never initialize or format the virtual disk as a troubleshooting step.
 
-### 5. Preserve existing data
+### 5. USB and FTP both unavailable after reboot
+
+USB boot synchronization is ordered **before** Samba and the optional FTP
+server, and the application updater waits for boot synchronization to finish.
+A pending network service may be normal while the Pi Zero W is copying queued
+files. The dashboard and SSH remain independent of boot synchronization.
+
+If both USB and FTP are unavailable, collect the current service states and
+the boot journal:
+
+```sh
+sudo amigabridge status
+sudo systemctl status amigabridge-usb.service amigabridge-ftp.service --no-pager -l
+sudo systemctl list-jobs
+sudo journalctl -b -u amigabridge-usb.service -u amigabridge-ftp.service --no-pager -n 100
+ls -l /sys/class/udc/
+```
+
+Look for `Checking incoming transfer queue`, `Checking virtual FAT32 drive`,
+`Publishing queued files`, and `USB connected (writable)`. Do not interrupt
+a running sync or remove power. Earlier builds could have boot-time ordering
+problems when the sync service itself attempted to restart a network writer.
+Get the latest application using the updater after any active synchronization
+has completed:
+
+```sh
+sudo systemctl start amigabridge-update.service
+sudo systemctl daemon-reload
+```
+
+If the boot job has finished and the controller reports `Image: ready` and
+`USB: disconnected`, run `sudo amigabridge connect` to reattach the existing
+drive without recopying files. Then, if FTP is already configured, run
+`sudo systemctl start amigabridge-ftp.service`. To confirm the service is
+listening, run `sudo ss -ltnp | grep ':21 '`.
+
+If the image is incomplete or the journal reports a FAT32 check failure,
+do **not** force a connection, format the drive, or remove the incomplete
+marker. Back up the image before investigating the filesystem. If the journal
+shows a USB operation is still running or an update was deferred, wait for
+the operation to finish; do not kill the sync process or forcibly delete
+its lock file.
+
+### 6. Preserve existing data
 
 If the controller reports an incomplete image or FAT32 check failure, preserve the original disk image and back it up before any repair. Never mount or repair the image while the USB gadget is connected. Finish any writes, safely eject from the host, then shut down using `sudo amigabridge shutdown` before removing power. Back up files and Amiga saves before reflashing.
 
