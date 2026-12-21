@@ -63,6 +63,11 @@ files=(
     payload/amigabridge-setup
     payload/amigabridge-web
     payload/amigabridge-webctl
+    payload/amigabridge-update
+    payload/amigabridge-ftpctl
+    payload/amigabridge-ftp.service
+    payload/amigabridge-update.service
+    payload/amigabridge-update.timer
     payload/amigabridge-setup.service
     payload/amigabridge-usb.service
     payload/amigabridge-web.service

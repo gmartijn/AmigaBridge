@@ -1,0 +1,11 @@
+[Unit]
+Description=Check AmigaBridge GitHub main for updates
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=6h
+RandomizedDelaySec=1min
+Unit=amigabridge-update.service
+
+[Install]
+WantedBy=timers.target

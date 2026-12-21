@@ -65,6 +65,99 @@ sudo bash scripts/enable-lan-web.sh
 
 Choose the dashboard password when prompted. This installs the gateway and creates the device certificate; it does not reformat or modify the USB image or transfer queue. Back up important saves before any system upgrade. The script assumes a dedicated AmigaBridge appliance and refuses to replace an independently enabled Nginx service.
 
+## Automatic application updates
+
+New source builds enable the updater by default (`auto_update = true` in
+`amigabridge.ini`); existing v1.2 cards require a one-time bootstrap. No HDMI,
+reflash, or reboot is needed. From an SSH session on the configured Pi:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends git
+git clone https://github.com/gmartijn/AmigaBridge.git
+cd AmigaBridge
+sudo bash scripts/enable-auto-update.sh
+```
+
+If you already cloned the project, use `git pull --ff-only` instead of cloning.
+The dashboard includes the A1200-inspired wordmark, installed commit, last
+check, **Check & install now**, and an automatic-updates toggle. The timer
+checks at boot (about five minutes) and every six hours thereafter. It fetches
+the fixed GitHub `main` branch over HTTPS, rejects non-fast-forward changes,
+validates the allowlisted Python and systemd payloads, and rolls back application
+files if installation fails. It never reformats or mounts the USB image, changes
+the transfer queue, or restarts USB or Samba. An update is deferred if a USB
+operation is running. The dashboard may briefly restart.
+
+```sh
+sudo systemctl start amigabridge-update.service
+sudo journalctl -u amigabridge-update.service -n 50
+sudo systemctl disable --now amigabridge-update.timer
+```
+
+**Trust model:** updates execute the repository's application code as root.
+Only enable this if you trust the repository maintainers and protect the main
+branch/account. HTTPS and Git object integrity are checked; commits are not
+signature-verified. OS package upgrades and new dependencies still need manual
+installation. If an update is interrupted, the next run attempts to restore the
+previous application files before proceeding. A backup of your SD card remains
+recommended.
+
+To use your own authorized A1200 PNG (up to 256 KiB) instead of the default
+unofficial wordmark, copy it to `/etc/amigabridge/a1200-logo.png` on the Pi.
+No official third-party artwork is included.
+
+## Optional legacy FTP
+
+FTP is **disabled by default** because it sends passwords and data without
+encryption. Enable it only on a trusted local Wi-Fi network; for safe file
+transfer on other networks, use the existing SFTP (SSH) or SMB service.
+After updating the application, finish all transfers and run from the latest
+repository checkout:
+
+```sh
+sudo bash scripts/enable-ftp.sh
+```
+
+Choose a separate FTP password when prompted. The script installs vsftpd and
+nftables, creates the non-shell user `amigaftp`, and starts a dedicated server
+restricted to the private IPv4 Wi-Fi subnet. It does not expose the live USB
+image or the Pi's root filesystem.
+
+| FTP setting | Value |
+| --- | --- |
+| Host | Pi's local IPv4 address (or `amigabridge.local` if supported) |
+| Protocol | FTP, plain (not SFTP or FTPS) |
+| Port | 21 |
+| Username | `amigaftp` |
+| Password | The unique FTP password you selected |
+| Upload directory | `/incoming` |
+| Archive directory | `/sent` |
+| Passive data ports | 50000–50009 |
+
+Use a client such as FileZilla or a legacy FTP client. Upload to `/incoming`,
+finish all transfers and safely eject THEA1200's USB drive, then select **Sync
+queue & reconnect** in the dashboard. Both SMB and FTP writers are stopped
+during publishing and restarted afterwards. A partial upload can be incomplete:
+always wait for transfer success before syncing. FTP users can modify the transfer
+shares; this is not a read-only account. Do not reuse your SSH/admin password or
+forward any FTP ports on the router.
+
+If Wi-Fi IP changes, restart the service to recalculate its local listener and
+firewall scope. The service fails closed when there is no private Wi-Fi IPv4
+subnet or its firewall rule cannot be installed.
+
+```sh
+sudo systemctl restart amigabridge-ftp.service
+sudo journalctl -u amigabridge-ftp.service -n 50
+sudo systemctl disable --now amigabridge-ftp.service
+sudo passwd -l amigaftp
+```
+
+The last two commands disable FTP and lock its account. The dedicated nftables
+table can also be removed with `sudo nft delete table inet amigabridge_ftp` after
+stopping FTP; never flush the entire firewall.
+
 ## Troubleshooting
 
 The original Raspberry Pi Zero W Rev 1.1 is the intended target. You can test AmigaBridge using a PC as the USB host instead of THEA1200. Wi-Fi reachability confirms that the Pi has booted; it does **not** mean the virtual USB disk is ready yet.

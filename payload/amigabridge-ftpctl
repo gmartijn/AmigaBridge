@@ -1,0 +1,91 @@
+#!/usr/bin/python3
+"""Render a LAN-only, authenticated legacy FTP server configuration."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+RUNTIME = Path("/run/amigabridge-ftp")
+PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+TABLE = "amigabridge_ftp"
+
+
+def wifi_address(info):
+    for iface in info:
+        if iface.get("ifname") != "wlan0":
+            continue
+        for address in iface.get("addr_info", []):
+            if address.get("family") != "inet" or address.get("scope") != "global":
+                continue
+            entry = ipaddress.IPv4Interface(f"{address['local']}/{address['prefixlen']}")
+            if any(entry.network.subnet_of(net) for net in PRIVATE):
+                return entry
+    raise RuntimeError("No private IPv4 Wi-Fi subnet; FTP is disabled")
+
+
+def config(entry):
+    return f"""listen=YES
+listen_ipv6=NO
+listen_address={entry.ip}
+listen_port=21
+background=NO
+anonymous_enable=NO
+local_enable=YES
+write_enable=YES
+chroot_local_user=YES
+allow_writeable_chroot=NO
+local_root=/srv/amigabridge
+pam_service_name=amigabridge-ftp
+userlist_enable=YES
+userlist_deny=NO
+userlist_file=/etc/amigabridge/ftp-users
+local_umask=0007
+file_open_mode=0660
+secure_chroot_dir=/run/amigabridge-ftp/empty
+pasv_enable=YES
+pasv_address={entry.ip}
+pasv_min_port=50000
+pasv_max_port=50009
+pasv_promiscuous=NO
+port_promiscuous=NO
+ssl_enable=NO
+max_clients=3
+max_per_ip=2
+idle_session_timeout=300
+data_connection_timeout=300
+delete_failed_uploads=YES
+xferlog_enable=YES
+hide_ids=YES
+"""
+
+
+def rules(entry, exists):
+    # Only our dedicated table is replaced, atomically in one nft transaction.
+    return (f"delete table inet {TABLE}\n" if exists else "") + f"""add table inet {TABLE}
+add chain inet {TABLE} input {{ type filter hook input priority -5; policy accept; }}
+add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} iifname "wlan0" ip saddr {entry.network} ip daddr {entry.ip} accept
+add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} drop
+"""
+
+
+def render():
+    info = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "dev", "wlan0"]))
+    entry = wifi_address(info)
+    root = Path("/srv/amigabridge")
+    if not root.is_dir() or root.stat().st_uid != 0 or root.stat().st_mode & 0o022:
+        raise RuntimeError("FTP share root must be root-owned and not group/other writable")
+    RUNTIME.mkdir(mode=0o750, exist_ok=True)
+    (RUNTIME / "empty").mkdir(mode=0o555, exist_ok=True)
+    (RUNTIME / "vsftpd.conf").write_text(config(entry))
+    exists = subprocess.run(["nft", "list", "table", "inet", TABLE],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    subprocess.run(["nft", "-f", "-"], input=rules(entry, exists), text=True, check=True)
+    print(f"Legacy FTP available on {entry.ip}:21; subnet {entry.network}", flush=True)
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("Run using sudo.")
+    render()

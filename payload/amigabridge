@@ -143,15 +143,19 @@ def archive(src):
     for directory in [dest.parent,*dest.parent.parents]:
         if directory==SENT: break
         shutil.chown(directory,user="amiga",group="amiga")
-        directory.chmod(0o770)
+        directory.chmod(0o2770)
     final=target_for(src,dest)
     if final.exists(): src.unlink()
     else: src.replace(final)
 def publish():
     # USB host must be safely ejected first, except at boot when not exposed.
     active=subprocess.run(["systemctl","is-active","--quiet","smbd"]).returncode==0
+    ftp_state=subprocess.run(["systemctl","is-active","amigabridge-ftp.service"],capture_output=True,text=True).stdout.strip()
+    ftp_active=ftp_state in ("active","activating","reloading")
     if active: run("systemctl","stop","smbd")
     try:
+        # Quiesce both network writers before reading or moving queued files.
+        if ftp_active: run("systemctl","stop","amigabridge-ftp.service")
         preflight()
         detach()
         if not IMAGE.exists(): create_image()
@@ -190,7 +194,10 @@ def publish():
         attach()
         log(f"Sync complete: {len(completed)} queued files processed.")
     finally:
-        if active: run("systemctl","start","smbd")
+        try:
+            if active: run("systemctl","start","smbd")
+        finally:
+            if ftp_active: run("systemctl","start","--no-block","amigabridge-ftp.service")
 def status():
     connected=(G/"UDC").exists() and bool((G/"UDC").read_text().strip())
     print("USB: "+("connected (writable)" if connected else "disconnected"))

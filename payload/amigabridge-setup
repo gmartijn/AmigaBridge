@@ -23,6 +23,7 @@ def main():
     web_pw=s.get("web_password","").strip() or pw
     country=s.get("country","NL").upper()
     size=s.getint("usb_size_gib",24)
+    auto_update=s.getboolean("auto_update",True)
     if not ssid or ssid=="YOUR_WIFI_NAME" or wifi=="YOUR_WIFI_PASSWORD" or not 8<=len(wifi)<=63:
         raise RuntimeError("Edit amigabridge.ini with 2.4 GHz WPA2 Wi-Fi credentials.")
     if pw=="CHOOSE_A_STRONG_PASSWORD" or len(pw)<12 or "\n" in pw or "\r" in pw:
@@ -56,7 +57,7 @@ def main():
     status("Wi-Fi connected. Installing Samba and HTTPS packages (Internet required; several minutes).")
     env=dict(os.environ,DEBIAN_FRONTEND="noninteractive")
     run("apt-get","-o","Acquire::Retries=3","update",env=env)
-    run("apt-get","-y","--no-install-recommends","install","samba","rsync","dosfstools","openssl","nginx-light",env=env)
+    run("apt-get","-y","--no-install-recommends","install","samba","rsync","dosfstools","openssl","nginx-light","git","ca-certificates",env=env)
     run("systemctl","disable","--now","nginx.service")
     run("systemctl","stop","smbd.service")
     run("systemctl","disable","--now","nmbd.service")
@@ -64,7 +65,7 @@ def main():
         stage=pathlib.Path("/srv/amigabridge")/share
         stage.mkdir(parents=True,exist_ok=True)
         run("chown","amiga:amiga",stage)
-        stage.chmod(0o770)
+        stage.chmod(0o2770)
     smb=pathlib.Path("/etc/samba/smb.conf")
     smb.write_text("""[global]
    server role = standalone server
@@ -108,6 +109,8 @@ def main():
     run("systemctl","start","amigabridge-web.service")
     run("systemctl","start","--no-block","amigabridge-web-lan.service")
     (DATA/"setup.done").touch()
+    if auto_update:
+        subprocess.run(["systemctl","enable","--now","amigabridge-update.timer"],check=False)
     CONFIG.unlink(missing_ok=True)
     status("READY: \\\\amigabridge\\incoming | SSH: amiga@amigabridge.local | Web: https://amigabridge.local:8443 (trust device CA first)")
     log=DATA/"setup.done"

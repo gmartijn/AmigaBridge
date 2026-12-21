@@ -8,3 +8,6 @@ payload/amigabridge-webctl text eol=lf
 payload/*.service text eol=lf
 payload/*.example text eol=lf
 payload/*.txt text eol=lf
+payload/amigabridge-update text eol=lf
+payload/*.timer text eol=lf
+payload/amigabridge-ftpctl text eol=lf

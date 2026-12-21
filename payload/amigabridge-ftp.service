@@ -1,0 +1,19 @@
+[Unit]
+Description=AmigaBridge opt-in legacy FTP transfer queue
+Wants=network-online.target
+After=network-online.target nftables.service amigabridge-usb.service
+ConditionPathExists=/var/lib/amigabridge/setup.done
+ConditionPathExists=/etc/amigabridge/ftp-users
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+RuntimeDirectory=amigabridge-ftp
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/local/sbin/amigabridge-ftpctl
+ExecStart=/usr/sbin/vsftpd /run/amigabridge-ftp/vsftpd.conf
+Restart=on-failure
+RestartSec=20s
+
+[Install]
+WantedBy=multi-user.target
