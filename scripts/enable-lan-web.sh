@@ -19,5 +19,6 @@ systemctl daemon-reload
 systemctl enable --now amigabridge-web.service
 systemctl enable amigabridge-web-lan.service
 systemctl restart amigabridge-web-lan.service
-echo "Open https://amigabridge.local:8443/ after trusting the device CA."
+echo "Open https://amigabridge.local:8443/ or one of these IP URLs after trusting the device CA:"
+/usr/local/sbin/amigabridge-webctl urls
 echo "Username: amiga. CA certificate: /boot/firmware/AmigaBridge-LAN-CA.crt"

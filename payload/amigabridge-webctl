@@ -43,23 +43,56 @@ def validate_password(password):
             any(c in password for c in ("\n", "\r", "\x00"))):
         raise ValueError("Choose a web password of 12–128 bytes without line breaks.")
 
-def generate_certificates(destination, temp_dir="/run"):
-    """Generate a per-device CA and leaf; CA private key exists only in tmpfs."""
+def private_addresses(addresses):
+    """Normalize and validate IP SAN inputs before writing OpenSSL/nginx config."""
+    result = set()
+    for value in addresses:
+        address = ipaddress.IPv4Address(value)
+        if not any(address in network for network in PRIVATE_NETWORKS):
+            raise ValueError("Only RFC1918 IPv4 addresses are allowed for LAN management.")
+        result.add(address)
+    return sorted(result)
+
+def certificate_matches(cat, crt, key, addresses):
+    """Check exact SANs, validity and key pairing before reusing a certificate."""
+    expected = {"DNS:" + n for n in NAMES} | {"IP Address:" + str(a) for a in addresses}
+    try:
+        san = run("openssl","x509","-in",crt,"-noout","-ext","subjectAltName",
+                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True).stdout
+        actual = {part.strip() for line in san.splitlines()[1:] for part in line.split(",")
+                  if part.strip()}
+        if actual != expected:
+            return False
+        run("openssl","verify","-purpose","sslserver","-CAfile",cat,crt,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        cert_pub = run("openssl","x509","-in",crt,"-noout","-pubkey",
+                       stdout=subprocess.PIPE,stderr=subprocess.DEVNULL).stdout
+        key_pub = run("openssl","pkey","-in",key,"-pubout",
+                      stdout=subprocess.PIPE,stderr=subprocess.DEVNULL).stdout
+        return cert_pub == key_pub
+    except subprocess.CalledProcessError:
+        return False
+
+def generate_certificates(destination, addresses=(), temp_dir="/run"):
+    """Generate a device CA and leaf when SANs change; never persist the CA key."""
+    addresses = private_addresses(addresses)
     cat = destination / "web-ca.crt"
     crt = destination / "web-server.crt"
     key = destination / "web-server.key"
     if all(p.is_file() for p in (cat, crt, key)):
-        return
-    if any(p.exists() for p in (cat, crt, key)):
+        if certificate_matches(cat, crt, key, addresses):
+            return False
+    elif any(p.exists() for p in (cat, crt, key)):
         raise RuntimeError("Incomplete TLS certificate set. Recover from backup or remove the incomplete set locally before reconfiguring.")
     with tempfile.TemporaryDirectory(prefix="amigabridge-ca-", dir=temp_dir) as d:
         d = pathlib.Path(d)
-        # Issue a leaf for the device hostname; never persist the CA signing key.
+        # Issue a leaf for the hostname and assigned Wi-Fi IPs; never persist the CA key.
         extensions = d / "leaf.cnf"
         extensions.write_text("[leaf]\nbasicConstraints=critical,CA:FALSE\n"
                               "keyUsage=critical,digitalSignature,keyEncipherment\n"
                               "extendedKeyUsage=serverAuth\n"
-                              "subjectAltName=DNS:amigabridge.local,DNS:amigabridge\n")
+                              "subjectAltName=" + ",".join(["DNS:" + n for n in NAMES] +
+                                                          ["IP:" + str(a) for a in addresses]) + "\n")
         quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-sha256",
             "-days","3650","-subj","/CN=AmigaBridge device CA "+secrets.token_hex(4),
@@ -74,9 +107,23 @@ def generate_certificates(destination, temp_dir="/run"):
             "-days","825","-sha256","-extfile",extensions,"-extensions","leaf",
             "-out",d/"server.crt",**quiet)
         run("openssl","verify","-CAfile",d/"ca.crt","-verify_hostname","amigabridge.local",d/"server.crt",**quiet)
+        for address in addresses:
+            run("openssl","verify","-CAfile",d/"ca.crt","-verify_ip",address,d/"server.crt",**quiet)
         write_secure(key,(d/"server.key").read_bytes(),0o600)
         write_secure(crt,(d/"server.crt").read_bytes(),0o644)
         write_secure(cat,(d/"ca.crt").read_bytes(),0o644)
+    return True
+
+def publish_ca():
+    # Only the public CA certificate is exposed on the FAT boot partition.
+    public = BOOT/"AmigaBridge-LAN-CA.crt"
+    ca = (CONF/"web-ca.crt").read_bytes()
+    if not public.is_file() or public.read_bytes() != ca:
+        public.write_bytes(ca)
+
+def wifi_info():
+    return json.loads(run("ip","-j","-4","addr","show","dev","wlan0",
+                          stdout=subprocess.PIPE,text=True).stdout)
 
 def configure(password):
     validate_password(password)
@@ -90,13 +137,20 @@ def configure(password):
     if not hashed.startswith("$6$"):
         raise RuntimeError("Could not derive the dashboard password verifier.")
     write_secure(CONF/"web.htpasswd",("amiga:"+hashed+"\n").encode(),0o640,gid)
-    generate_certificates(CONF)
-    # Only the public CA certificate is exposed on the FAT boot partition.
-    (BOOT/"AmigaBridge-LAN-CA.crt").write_bytes((CONF/"web-ca.crt").read_bytes())
+    try:
+        addresses = [interface.ip for interface in wlan_interfaces(wifi_info())]
+    except (RuntimeError, subprocess.CalledProcessError):
+        addresses = []
+    # If Wi-Fi has no usable private address, preserve existing certs. The
+    # gateway will fail closed and regenerate the cert once Wi-Fi is ready.
+    if addresses or not all((CONF/name).is_file() for name in
+                            ("web-ca.crt","web-server.crt","web-server.key")):
+        generate_certificates(CONF, addresses)
+    publish_ca()
     print("LAN management credentials and TLS certificate configured.")
     run("openssl","x509","-in",CONF/"web-ca.crt","-noout","-fingerprint","-sha256")
 
-def wlan_networks(info):
+def wlan_interfaces(info):
     result=set()
     for interface in info:
         if interface.get("ifname")!="wlan0":
@@ -104,17 +158,28 @@ def wlan_networks(info):
         for address in interface.get("addr_info",[]):
             if address.get("family")!="inet" or address.get("scope")!="global":
                 continue
-            network=ipaddress.ip_interface(f"{address['local']}/{address['prefixlen']}").network
-            if any(network.subnet_of(private) for private in PRIVATE_NETWORKS):
-                result.add(network)
+            entry=ipaddress.IPv4Interface(f"{address['local']}/{address['prefixlen']}")
+            if any(entry.network.subnet_of(private) for private in PRIVATE_NETWORKS):
+                result.add(entry)
     if not result:
         raise RuntimeError("No RFC1918 IPv4 Wi-Fi subnet; LAN management stays blocked.")
     return sorted(result)
 
-def nginx_config(networks, conf=CONF, runtime=RUNTIME, port=PORT):
-    if not networks:
-        raise RuntimeError("No allowed Wi-Fi networks.")
+def wlan_networks(info):
+    return sorted({entry.network for entry in wlan_interfaces(info)})
+
+def nginx_config(networks, addresses, conf=CONF, runtime=RUNTIME, port=PORT):
+    addresses=private_addresses(addresses)
+    if not networks or not addresses:
+        raise RuntimeError("No allowed Wi-Fi networks/addresses.")
+    if any(not any(address in network for network in networks) for address in addresses):
+        raise RuntimeError("Wi-Fi address outside configured subnet.")
     rules="\n".join(f"        allow {n};" for n in networks)
+    hosts=[*NAMES, *map(str,addresses)]
+    allowed_hosts="\n".join(f"        {name} 1;" for name in hosts)
+    listeners="\n".join(f"        listen {address}:{port} ssl default_server;"
+                         for address in addresses)
+    hostnames=" ".join(hosts)
     return f"""user www-data;
 worker_processes 1;
 pid {runtime}/nginx.pid;
@@ -130,9 +195,13 @@ http {{
     scgi_temp_path {runtime}/scgi;
     limit_req_zone $binary_remote_addr zone=ab_rate:1m rate=1r/s;
     limit_conn_zone $binary_remote_addr zone=ab_conn:1m;
+    map $host $ab_host_allowed {{
+        default 0;
+{allowed_hosts}
+    }}
     server {{
-        listen 0.0.0.0:{port} ssl default_server;
-        server_name amigabridge.local amigabridge;
+{listeners}
+        server_name {hostnames};
         ssl_certificate {conf}/web-server.crt;
         ssl_certificate_key {conf}/web-server.key;
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -143,7 +212,7 @@ http {{
         client_body_timeout 10s;
         send_timeout 15s;
         keepalive_timeout 15s;
-        if ($host !~* ^amigabridge(\\.local)?$) {{ return 421; }}
+        if ($ab_host_allowed = 0) {{ return 421; }}
 {rules}
         deny all;
         satisfy all;
@@ -167,22 +236,25 @@ http {{
 """
 
 def render():
-    for name in ("web.htpasswd","web-server.key","web-server.crt"):
-        if not (CONF/name).is_file():
-            raise RuntimeError("LAN web setup is incomplete; run sudo amigabridge-webctl configure.")
-    info=json.loads(run("ip","-j","-4","addr","show","dev","wlan0",
-                         stdout=subprocess.PIPE,text=True).stdout)
-    networks=wlan_networks(info)
+    if not (CONF/"web.htpasswd").is_file():
+        raise RuntimeError("LAN web setup is incomplete; run sudo amigabridge-webctl configure.")
+    interfaces=wlan_interfaces(wifi_info())
+    networks=sorted({entry.network for entry in interfaces})
+    addresses=private_addresses(entry.ip for entry in interfaces)
+    if generate_certificates(CONF, addresses):
+        print("TLS device CA and certificate changed; verify and trust the new public CA.")
+    publish_ca()
     RUNTIME.mkdir(mode=0o700,parents=True,exist_ok=True)
     # Nginx worker must be able to traverse the temporary paths.
     os.chown(RUNTIME,0,grp.getgrnam("www-data").gr_gid)
     RUNTIME.chmod(0o750)
-    write_secure(RUNTIME/"nginx.conf",nginx_config(networks).encode(),0o600)
+    write_secure(RUNTIME/"nginx.conf",nginx_config(networks,addresses).encode(),0o600)
     print("LAN management allowed from: "+", ".join(map(str,networks)))
+    print("Management URL(s): "+", ".join(f"https://{address}:{PORT}/" for address in addresses))
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["configure","render","fingerprint"])
+    parser.add_argument("command",choices=["configure","render","fingerprint","urls"])
     parser.add_argument("--password-stdin",action="store_true")
     args=parser.parse_args()
     if os.geteuid()!=0:
@@ -197,6 +269,9 @@ def main():
         configure(password)
     elif args.command=="render":
         render()
+    elif args.command=="urls":
+        for address in private_addresses(entry.ip for entry in wlan_interfaces(wifi_info())):
+            print(f"https://{address}:{PORT}/")
     else:
         run("openssl","x509","-in",CONF/"web-ca.crt","-noout","-fingerprint","-sha256")
 

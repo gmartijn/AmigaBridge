@@ -34,15 +34,27 @@ class LanWebTests(unittest.TestCase):
                 web.wlan_networks(info)
 
     def test_config(self):
-        cfg = web.nginx_config(web.wlan_networks([interface("wlan0","10.3.4.5",24)]))
-        for expected in ("listen 0.0.0.0:8443 ssl", "allow 10.3.4.0/24;",
+        cfg = web.nginx_config(web.wlan_networks([interface("wlan0","10.3.4.5",24)]),
+                               ["10.3.4.5"])
+        for expected in ("listen 10.3.4.5:8443 ssl", "10.3.4.5 1;", "default 0;", "return 421;", "allow 10.3.4.0/24;",
                          "deny all;", "satisfy all;", 'auth_basic "AmigaBridge";',
                          "ssl_protocols TLSv1.2 TLSv1.3;", "proxy_pass http://127.0.0.1:8080;",
                          'proxy_set_header Authorization "";', "location = /"):
             self.assertIn(expected, cfg)
         self.assertLess(cfg.index("allow 10.3.4.0/24;"), cfg.index("deny all;"))
         with self.assertRaises(RuntimeError):
-            web.nginx_config([])
+            web.nginx_config([], [])
+
+    def test_ip_allowlist(self):
+        info = [interface("eth0", "10.0.0.5", 24),
+                interface("wlan0", "192.168.3.15", 24)]
+        self.assertEqual(list(map(str, (entry.ip for entry in web.wlan_interfaces(info)))),
+                         ["192.168.3.15"])
+        for bad in ("8.8.8.8", "127.0.0.1", "169.254.1.1", "2001:db8::1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                web.private_addresses([bad])
+        with self.assertRaises(RuntimeError):
+            web.nginx_config(web.wlan_networks(info), ["192.168.4.15"])
 
     def test_password_validation(self):
         web.validate_password("a strong dashboard password")
@@ -73,3 +85,32 @@ class LanWebTests(unittest.TestCase):
                                     "-verify_hostname","other.local",str(root/"web-server.crt")],
                                    capture_output=True)
             self.assertNotEqual(wrong.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires openssl")
+    def test_ip_certificate_migration_and_rotation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            def write_local(path, data, mode=0o600, gid=0):
+                path.write_bytes(data)
+                path.chmod(mode)
+            with patch.object(web, "write_secure", write_local):
+                web.generate_certificates(root, temp_dir=d)
+                old_ca = (root/"web-ca.crt").read_bytes()
+                self.assertTrue(web.generate_certificates(root, ["192.168.3.15"], temp_dir=d))
+                new_ca = (root/"web-ca.crt").read_bytes()
+                self.assertNotEqual(old_ca, new_ca)
+                self.assertFalse(web.generate_certificates(root, ["192.168.3.15"], temp_dir=d))
+                self.assertEqual(new_ca, (root/"web-ca.crt").read_bytes())
+                for flag, name in (("-verify_hostname", "amigabridge.local"),
+                                   ("-verify_ip", "192.168.3.15")):
+                    subprocess.run(["openssl","verify","-CAfile",str(root/"web-ca.crt"),
+                                    flag,name,str(root/"web-server.crt")],
+                                   check=True, stdout=subprocess.DEVNULL)
+                self.assertTrue(web.generate_certificates(root, ["192.168.3.20"], temp_dir=d))
+                self.assertNotEqual(new_ca, (root/"web-ca.crt").read_bytes())
+                for ip, succeeds in (("192.168.3.15",False), ("192.168.3.20",True)):
+                    result = subprocess.run(["openssl","verify","-CAfile",str(root/"web-ca.crt"),
+                                              "-verify_ip",ip,str(root/"web-server.crt")],
+                                             capture_output=True)
+                    self.assertEqual(result.returncode == 0, succeeds)
+                self.assertFalse((root/"web-ca.key").exists())
