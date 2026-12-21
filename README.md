@@ -55,6 +55,99 @@ sudo bash scripts/enable-lan-web.sh
 
 Choose the dashboard password when prompted. This installs the gateway and creates the device certificate; it does not reformat or modify the USB image or transfer queue. Back up important saves before any system upgrade. The script assumes a dedicated AmigaBridge appliance and refuses to replace an independently enabled Nginx service.
 
+## Troubleshooting
+
+The original Raspberry Pi Zero W Rev 1.1 is the intended target. You can test AmigaBridge using a PC as the USB host instead of THEA1200. Wi-Fi reachability confirms that the Pi has booted; it does **not** mean the virtual USB disk is ready yet.
+
+### 1. Check power, cable and first-boot configuration
+
+- Use the Pi's micro-USB port marked **USB**, not **PWR IN**, with a known-good data-capable USB cable. A charge-only cable can power the Pi without allowing USB enumeration. Do not connect a second power source using an ordinary USB connection that permits backfeeding.
+- The Zero W's green activity LED can remain on when idle; a steady LED alone does not establish a boot failure.
+- Before first boot, edit `amigabridge.ini` on the visible FAT boot partition. Use your 2.4 GHz WPA2 Wi-Fi SSID/password, an admin password of at least 12 characters, the correct country and an appropriate virtual disk size.
+- A 64 GB card is recommended for the default `usb_size_gib = 24`; use `usb_size_gib = 10` for a 32 GB card. First-boot provisioning checks for the expanded root partition and space for the disk, transfer queue and OS.
+- First boot requires Internet access for the package installation. Allow 10–30 minutes or longer, particularly on the original single-core Zero W. The Pi may reboot during initial expansion. Do not interrupt an active installation.
+
+### 2. Check network connectivity
+
+Look for `amigabridge` in your router's connected devices. From Windows PowerShell or a terminal:
+
+```sh
+ping amigabridge.local
+ssh amiga@amigabridge.local
+```
+
+If hostname resolution fails, use the IP address assigned by your router. Log in using the admin password you selected in the configuration. If SSH is unavailable after allowing first boot to finish, shut down safely if possible, remove the SD card only when powered off, and inspect `amigabridge-status.txt` on bootfs. If the file is absent, setup may not have started; check the SD card, flash verification and power supply. If the original INI remains, provisioning has not completed; correct any reported configuration issue before retrying.
+
+### 3. Check provisioning and virtual disk creation
+
+Once connected through SSH, run:
+
+```sh
+sudo amigabridge status
+sudo cat /boot/firmware/amigabridge-status.txt
+sudo systemctl status amigabridge-setup --no-pager
+sudo journalctl -u amigabridge-setup -b --no-pager -n 60
+sudo ls -lh /var/lib/amigabridge/
+df -h /
+```
+
+For example, the following status indicates that the Pi is running, but initial provisioning has not yet created the virtual USB image:
+
+```text
+USB: disconnected
+Image: not created
+Queued files: 0
+SD free: 51.9 GiB
+```
+
+If the boot status says `Wi-Fi connected. Installing Samba packages (Internet required; several minutes).` (v1.1), or the equivalent Samba/HTTPS message in v1.2, package installation is in progress or stopped at that stage. Check the service and follow the live log:
+
+```sh
+sudo journalctl -u amigabridge-setup -f
+```
+
+Press Ctrl+C to exit the log viewer; this does not stop installation. If package downloads or installation are progressing, wait. If they fail, check Internet/DNS connectivity, the reported package error and available space. Do not restart the setup while package installation is still running. Once the error is resolved, retry a failed setup:
+
+```sh
+sudo systemctl restart amigabridge-setup
+```
+
+A successful first boot creates the FAT32 image at `/var/lib/amigabridge/amiga.img`, attaches the writable USB gadget, enables the SMB shares and records a `READY` status. Typical controller status is `USB: connected (writable)` and `Image: ready`. A connected status here means the gadget is bound to the Pi's device controller; it does not by itself prove the host has enumerated it.
+
+### 4. Diagnose USB enumeration
+
+If the image is ready but the PC or THEA1200 does not see a drive, run:
+
+```sh
+ls -l /sys/class/udc/
+cat /sys/class/udc/*/state
+sudo dmesg | grep -Ei 'dwc2|gadget|mass_storage|udc|configfs'
+sudo journalctl -u amigabridge-usb -b --no-pager -n 60
+```
+
+| UDC state or result | Interpretation |
+| --- | --- |
+| `configured` | Host USB enumeration reached the configured state. Check whether the host has recognized the storage and its FAT32 partition. |
+| `not-attached` | The controller does not report an attached USB host. Check the data cable and USB port. |
+| `addressed` | Host enumeration has progressed but is not yet configured. Check host and kernel logs. |
+| Empty UDC directory | No USB device controller is registered. Check the Pi model, boot overlay and kernel logs. |
+
+The expected peripheral-mode overlay in `/boot/firmware/config.txt` is `dtoverlay=dwc2,dr_mode=peripheral`. Do not add a competing USB gadget driver.
+
+If the image is ready, not marked incomplete, and the gadget is disconnected, try:
+
+```sh
+sudo amigabridge connect
+```
+
+On Windows, open **Device Manager** to check for USB mass storage or an unknown USB device, then open Disk Management (Win+R, `diskmgmt.msc`). Look for a disk named **AMIGABRIDGE** or a FAT32 volume without a drive letter. Never initialize or format the virtual disk as a troubleshooting step.
+
+### 5. Preserve existing data
+
+If the controller reports an incomplete image or FAT32 check failure, preserve the original disk image and back it up before any repair. Never mount or repair the image while the USB gadget is connected. Finish any writes, safely eject from the host, then shut down using `sudo amigabridge shutdown` before removing power. Back up files and Amiga saves before reflashing.
+
+When reporting a problem, include the Pi model, image version, SD card capacity, boot status, controller status, service logs and USB controller state. Redact Wi-Fi/admin passwords, other credentials and any sensitive network details. Do not share the populated `amigabridge.ini`.
+
 ## Build an SD card image
 
 On a Linux host with at least 8 GB of free storage, install the standard build dependencies (Debian/Ubuntu):
