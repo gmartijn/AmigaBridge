@@ -36,14 +36,24 @@ Do not put real passwords in the repository. The tracked configuration is an [ex
 
 ## Direct LAN management
 
-Open **https://amigabridge.local:8443/** from a device on your home Wi-Fi subnet. No SSH tunnel is necessary.
+Open **https://amigabridge.local:8443/** or **https://<PI-LAN-IP>:8443/** from a device on the same home Wi-Fi subnet. For example, if the Pi has address `192.168.1.123`, open `https://192.168.1.123:8443/`. No SSH tunnel is necessary. To discover the current IP URL(s) on the Pi, run `sudo amigabridge-webctl urls`.
 
 - Username: `amiga`. Use `web_password` from the configuration (or `admin_password` if left blank).
-- On the first boot the Pi creates a unique TLS certificate and private key. The public device CA is saved to `/boot/firmware/AmigaBridge-LAN-CA.crt`. Obtain it from the SD card after a safe shutdown, or use SSH/SCP after verifying the SSH server identity. Verify its SHA-256 fingerprint with `sudo amigabridge-webctl fingerprint` over trusted SSH, then import that CA into your computer/browser's trusted certificate store. Do not ignore certificate warnings. The CA's signing private key is destroyed after generation; the web server key stays on the Pi.
-- Use the hostname, not the numerical IP; the certificate covers `amigabridge.local` and `amigabridge`. If mDNS does not work, configure local DNS or a hosts entry to map the hostname to the Pi's address.
+- On the first boot the Pi creates a unique TLS certificate and private key. The public device CA is saved to `/boot/firmware/AmigaBridge-LAN-CA.crt`. Obtain it from the SD card after a safe shutdown, or use SSH/SCP after verifying the SSH server identity. Verify its SHA-256 fingerprint with `sudo amigabridge-webctl fingerprint` over trusted SSH, then import that CA into your computer/browser's trusted certificate store. Do not ignore certificate warnings. The CA's signing private key is destroyed after generation; the web server key stays on the Pi. If the assigned private IPv4 address changes or the certificate expires, the gateway creates a new device CA and certificate at its next restart/reload. Remove the old CA from your client trust store, then verify the new fingerprint and trust the updated CA. A DHCP reservation for the Pi is recommended to keep its IP and CA stable.
+- The certificate covers `amigabridge.local`, `amigabridge` and the Pi's assigned RFC1918 IPv4 Wi-Fi address(es). Arbitrary Host headers are rejected with HTTP 421; use an advertised URL. The HTTPS listener binds only to the assigned private Wi-Fi address(es).
 - Nginx enforces TLS, authentication and an IPv4 source restriction to the private Wi-Fi subnet. The original controller remains bound to loopback, and the dashboard is not available over plain HTTP. Never forward port 8443 (or SSH/SMB) on your router. Use only a trusted LAN.
-- If the Pi changes networks, restart `amigabridge-web-lan.service` or reboot to recalculate the allowed subnet. The gateway fails closed if no RFC1918 IPv4 Wi-Fi subnet is present.
+- If the Pi changes address or networks, run `sudo systemctl restart amigabridge-web-lan.service` or reboot to recalculate the listener, allowed subnet and IP certificate SANs. The gateway fails closed if no RFC1918 IPv4 Wi-Fi subnet is present.
 - Reset the dashboard password using `sudo amigabridge-webctl configure`. For troubleshooting, use `sudo journalctl -u amigabridge-web-lan -b` and the original SSH tunnel: `ssh -L 8080:127.0.0.1:8080 amiga@amigabridge.local`.
+
+### Enable IP access on an existing v1.2 installation
+
+A v1.2 image built before this update only supports the hostname and may return **421 Misdirected Request** when accessed via its numeric IP. Get the latest source onto the Pi, then from the repository root run:
+
+```sh
+sudo bash scripts/enable-lan-ip.sh
+```
+
+This updates only the LAN management controller and restarts the HTTPS gateway; existing dashboard credentials, USB disk and SMB shares are preserved. The old device CA cannot sign a replacement certificate because its private signing key was intentionally discarded. The script therefore generates a new device CA with the assigned private IP in the server certificate. Verify the new SHA-256 fingerprint and import the new public CA, removing the previous one from your client trust store. The script prints the direct HTTPS URL(s). A failed gateway restart attempts to restore the prior controller and certificates.
 
 ### Upgrade an existing v1.1 SD card without reflashing
 
@@ -196,7 +206,7 @@ The default output is `dist\AmigaBridge_v1.2.img.xz` plus `dist\AmigaBridge_v1.2
 
 ```sh
 python3 -m unittest discover -s tests -v
-bash -n scripts/build-image.sh scripts/enable-lan-web.sh scripts/build-image-wsl.sh
+bash -n scripts/build-image.sh scripts/enable-lan-web.sh scripts/build-image-wsl.sh scripts/enable-lan-ip.sh
 ```
 
 The tests cover file transfer, collision preservation, identical-file handling and retry behavior using temporary directories, plus TLS certificate and LAN gateway configuration tests. The project is experimental: boot, USB enumeration, write compatibility and host-port power are still unverified on physical THEA1200 / Pi hardware.
