@@ -65,6 +65,18 @@ sudo bash scripts/enable-lan-web.sh
 
 Choose the dashboard password when prompted. This installs the gateway and creates the device certificate; it does not reformat or modify the USB image or transfer queue. Back up important saves before any system upgrade. The script assumes a dedicated AmigaBridge appliance and refuses to replace an independently enabled Nginx service.
 
+### Workbench-inspired management interface
+
+The management desktop uses original drawer-style shortcuts, beveled utility
+windows, and a responsive layout inspired by classic Amiga desktops. Select
+**System**, **Transfers**, **USB control**, **Updates**, or **Activity** to jump
+to the corresponding window. The top bar displays the current private Wi-Fi
+IPv4 address(es) assigned to `wlan0`, not the address used to open the
+browser. The IP, USB and FTP status refresh alongside transfer activity every
+five seconds. No external fonts, scripts, artwork or new services are needed.
+The optional dashboard browser-test workflow produces desktop and mobile PNG
+previews using synthetic transfer data (no real files or device access).
+
 ### Live transfer status
 
 The dashboard's **Transfers** section refreshes every five seconds without
