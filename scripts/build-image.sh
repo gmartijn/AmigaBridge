@@ -22,7 +22,7 @@ if [[ -z "${BASE_IMAGE:-}" ]]; then
   curl --fail --location --retry 3 "$BASE_URL" -o "$base"
 fi
 printf '%s  %s\n' "$BASE_SHA" "$base" | sha256sum -c -
-raw="$work/AmigaBridge_v1.1.img"
+raw="$work/AmigaBridge_v1.2.img"
 xz -dc "$base" > "$raw"
 read -r boot_offset root_offset root_bytes < <(python3 - "$raw" <<'PY'
 import struct,sys
@@ -52,6 +52,10 @@ write payload/amigabridge-setup /usr/local/sbin/amigabridge-setup
 set_inode_field /usr/local/sbin/amigabridge-setup mode 0100755
 write payload/amigabridge-web /usr/local/sbin/amigabridge-web
 set_inode_field /usr/local/sbin/amigabridge-web mode 0100755
+write payload/amigabridge-webctl /usr/local/sbin/amigabridge-webctl
+set_inode_field /usr/local/sbin/amigabridge-webctl mode 0100755
+write payload/amigabridge-web-lan.service /etc/systemd/system/amigabridge-web-lan.service
+set_inode_field /etc/systemd/system/amigabridge-web-lan.service mode 0100644
 write payload/amigabridge-setup.service /etc/systemd/system/amigabridge-setup.service
 set_inode_field /etc/systemd/system/amigabridge-setup.service mode 0100644
 write payload/amigabridge-usb.service /etc/systemd/system/amigabridge-usb.service
@@ -65,12 +69,12 @@ CMDS
 # debugfs batch mode does not necessarily return a nonzero code for a failed
 # individual command. Verify the inserted files byte-for-byte before writing.
 debugfs -w -f "$work/debugfs.commands" "$work/root.ext4"
-for name in amigabridge amigabridge-setup amigabridge-web; do
+for name in amigabridge amigabridge-setup amigabridge-web amigabridge-webctl; do
   debugfs -R "dump /usr/local/sbin/$name \"$work/verify-$name\"" "$work/root.ext4"
   cmp "payload/$name" "$work/verify-$name"
   debugfs -R "stat /usr/local/sbin/$name" "$work/root.ext4" | grep -q 'Mode:  0755'
 done
-for name in amigabridge-setup amigabridge-usb amigabridge-web; do
+for name in amigabridge-setup amigabridge-usb amigabridge-web amigabridge-web-lan; do
   debugfs -R "dump /etc/systemd/system/$name.service \"$work/verify-$name.service\"" "$work/root.ext4"
   cmp "payload/$name.service" "$work/verify-$name.service"
 done
@@ -91,13 +95,13 @@ mcopy -o -i "$raw@@$boot_offset" payload/README.txt ::AMIGABRIDGE-README.txt
 mcopy -i "$raw@@$boot_offset" ::amigabridge.ini "$work/verify-config"
 cmp payload/amigabridge.ini.example "$work/verify-config"
 if "$RAW_ONLY"; then
-  mv "$raw" "$ROOT/dist/AmigaBridge_v1.1.img"
-  artifact="AmigaBridge_v1.1.img"
+  mv "$raw" "$ROOT/dist/AmigaBridge_v1.2.img"
+  artifact="AmigaBridge_v1.2.img"
 else
   xz -T0 -6 "$raw"
   xz -t "$raw.xz"
-  mv "$raw.xz" "$ROOT/dist/AmigaBridge_v1.1.img.xz"
-  artifact="AmigaBridge_v1.1.img.xz"
+  mv "$raw.xz" "$ROOT/dist/AmigaBridge_v1.2.img.xz"
+  artifact="AmigaBridge_v1.2.img.xz"
 fi
 (cd "$ROOT/dist"; sha256sum "$artifact" > "$artifact.sha256")
 echo "Built and verified: dist/$artifact"

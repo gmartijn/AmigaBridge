@@ -1,0 +1,24 @@
+[Unit]
+Description=AmigaBridge HTTPS management gateway (local Wi-Fi subnet)
+Wants=network-online.target
+Requires=amigabridge-web.service
+After=network-online.target amigabridge-web.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+RuntimeDirectory=amigabridge-nginx
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/local/sbin/amigabridge-webctl render
+ExecStartPre=/usr/sbin/nginx -t -c /run/amigabridge-nginx/nginx.conf
+ExecStart=/usr/sbin/nginx -c /run/amigabridge-nginx/nginx.conf -g "daemon off;"
+ExecReload=/usr/local/sbin/amigabridge-webctl render
+ExecReload=/usr/sbin/nginx -t -c /run/amigabridge-nginx/nginx.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=15s
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
