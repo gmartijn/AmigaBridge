@@ -143,6 +143,14 @@ always wait for transfer success before syncing. FTP users can modify the transf
 shares; this is not a read-only account. Do not reuse your SSH/admin password or
 forward any FTP ports on the router.
 
+If you receive **421 Too many connections from your internet address**, close
+other FTP sessions and limit the client's simultaneous transfers to two (for
+example, in FileZilla's transfer settings). Earlier builds allowed only two
+connections per IP, including directory browsing. Updated builds allow six per
+IP and eight in total. Apply the application update, finish any active transfers,
+then run `sudo systemctl restart amigabridge-ftp.service` to load the new settings.
+The restart only affects FTP, not USB storage or Samba.
+
 If Wi-Fi IP changes, restart the service to recalculate its local listener and
 firewall scope. The service fails closed when there is no private Wi-Fi IPv4
 subnet or its firewall rule cannot be installed.
