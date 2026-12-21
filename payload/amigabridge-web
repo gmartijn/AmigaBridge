@@ -1,15 +1,49 @@
 #!/usr/bin/python3
-"""Loopback-only dashboard. Access through an authenticated SSH tunnel."""
+"""Loopback dashboard behind the authenticated LAN gateway or SSH tunnel."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import html, secrets, subprocess, threading, urllib.parse
+import base64, html, json, secrets, subprocess, threading, urllib.parse
+from pathlib import Path
 TOKEN=secrets.token_urlsafe(32)
 CMD="/usr/local/sbin/amigabridge"
 lock=threading.Lock()
 recent="No operation this session."
+UPDATE_ACTIONS = {
+    "update": ["systemctl", "start", "--no-block", "amigabridge-update.service"],
+    "enable-update": ["systemctl", "enable", "--now", "amigabridge-update.timer"],
+    "disable-update": ["systemctl", "disable", "--now", "amigabridge-update.timer"],
+}
+def branding():
+    # A custom local PNG may be supplied by the administrator. No third-party
+    # trademark artwork is distributed; the fallback is our own wordmark.
+    logo=Path("/etc/amigabridge/a1200-logo.png")
+    try:
+        if logo.is_file() and 8 <= logo.stat().st_size <= 256 * 1024:
+            data=logo.read_bytes()
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return '<img class="brand-logo" alt="A1200" src="data:image/png;base64,'+base64.b64encode(data).decode()+'">'
+    except OSError:
+        pass
+    return '<div class="brand-logo wordmark" aria-label="A1200"><span class="brand-bars"></span>A1200</div>'
+def update_panel(busy):
+    enabled=False
+    try:
+        enabled=subprocess.run(["systemctl","is-enabled","--quiet","amigabridge-update.timer"],timeout=5).returncode==0
+        record=json.loads(Path("/var/lib/amigabridge/update-status.json").read_text())
+    except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):
+        record={}
+    if not isinstance(record,dict): record={}
+    sha=html.escape(str(record.get("installed_sha") or "Not recorded")[:40])
+    checked=html.escape(str(record.get("checked_at") or "Not checked"))
+    message=html.escape(str(record.get("message") or "Awaiting first update check."))
+    disabled="disabled" if busy else ""
+    toggle="disable-update" if enabled else "enable-update"
+    label="Disable automatic updates" if enabled else "Enable automatic updates"
+    return f"""<section><h2>Software updates</h2><p>Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre>{message}</pre><form method="post"><input type="hidden" name="token" value="{TOKEN}"><button name="action" value="update" {disabled}>Check &amp; install now</button><button name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></section>"""
+
 def worker(command):
     global recent
     try:
-        result=subprocess.run([CMD,command],capture_output=True,text=True,timeout=3600)
+        result=subprocess.run(UPDATE_ACTIONS.get(command,[CMD,command]),capture_output=True,text=True,timeout=3600)
         recent=("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
     except Exception as e: recent=str(e)
     finally: lock.release()
@@ -20,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type","text/html; charset=utf-8")
         self.send_header("Cache-Control","no-store")
-        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options","nosniff")
         self.end_headers()
         self.wfile.write(body.encode())
@@ -31,11 +65,12 @@ class Handler(BaseHTTPRequestHandler):
         forms=""
         for action,label in [("publish","Sync queue & reconnect"),("disconnect","Disconnect USB"),("connect","Connect USB"),("shutdown","Shut down Pi")]:
             forms+=f'<button name="action" value="{action}" {"disabled" if busy else ""}>{label}</button>'
+        ftp=subprocess.run(["systemctl","is-active","--quiet","amigabridge-ftp.service"],capture_output=True).returncode==0
         self.page(200,f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AmigaBridge</title>
-<style>body{{background:#121c29;color:#e5edf5;font:16px system-ui;margin:0}}main{{max-width:680px;margin:40px auto;padding:24px}}section{{background:#203044;padding:20px;border-radius:12px;margin:18px 0}}h1{{font-size:32px;margin:0}}p{{line-height:1.55}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:#b5d7e9}}button{{background:#b4d7b6;color:#10271a;border:0;border-radius:8px;padding:12px 16px;margin:6px;cursor:pointer;font-weight:600}}button:disabled{{opacity:.4}}a{{color:#a7d5ff}}label{{display:block;margin:10px 0}}</style>
-<main><h1>AmigaBridge</h1><p>THEA1200 • Writable wireless USB storage</p><section><pre>{html.escape(s.stdout)}</pre><p>SMB: <b>\\\\amigabridge\\incoming</b></p></section>
-<section><h2>USB management</h2><p>Complete all SMB file copies and safely eject the virtual drive in THEA1200 before publishing, disconnecting or shutting down. Sync copies queued files onto the writable USB without overwriting existing files. Transferred files move to the sent share.</p><form method="post"><input type="hidden" name="token" value="{TOKEN}"><label><input type="checkbox" name="confirmed" value="yes" required> Transfers finished and drive safely ejected (or not connected).</label>{forms}</form></section>
-<section><h2>Activity</h2><p>{'Operation running; refresh for updates.' if busy else 'Idle'}</p><pre>{html.escape(recent)}</pre><a href="/">Refresh</a></section></main></html>""")
+<style>body{{background:#121c29;color:#e5edf5;font:16px system-ui;margin:0}}main{{max-width:680px;margin:40px auto;padding:24px}}section{{background:#203044;padding:20px;border-radius:12px;margin:18px 0}}h1{{font-size:32px;margin:0}}p{{line-height:1.55}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:#b5d7e9}}button{{background:#b4d7b6;color:#10271a;border:0;border-radius:8px;padding:12px 16px;margin:6px;cursor:pointer;font-weight:600}}button:disabled{{opacity:.4}}a{{color:#a7d5ff}}label{{display:block;margin:10px 0}}.brand-logo{{display:block;max-width:230px;max-height:92px;margin-bottom:16px}}.wordmark{{font:bold italic 52px/1 system-ui,sans-serif;letter-spacing:-4px;color:#f5e9d1;display:flex;align-items:center;gap:14px}}.brand-bars{{width:12px;height:40px;display:inline-block;background:linear-gradient(to bottom,#ed845c 0 33%,#f2c76f 33% 66%,#79bdc7 66%);transform:skew(-12deg)}}.note{{font-size:14px;color:#b5d7e9}}code{{overflow-wrap:anywhere}}</style>
+<main>{branding()}<h1>AmigaBridge</h1><p>THEA1200 • Writable wireless USB storage</p><section><pre>{html.escape(s.stdout)}</pre><p>SMB: <b>\\\\amigabridge\\incoming</b></p><p>FTP: {'Enabled • port 21 • user amigaftp (unencrypted)' if ftp else 'Disabled • optional legacy transfer'}</p></section>
+<section><h2>USB management</h2><p>Complete all SMB and FTP file copies and safely eject the virtual drive in THEA1200 before publishing, disconnecting or shutting down. Sync copies queued files onto the writable USB without overwriting existing files. Transferred files move to the sent share.</p><form method="post"><input type="hidden" name="token" value="{TOKEN}"><label><input type="checkbox" name="confirmed" value="yes" required> Transfers finished and drive safely ejected (or not connected).</label>{forms}</form></section>
+{update_panel(busy)}<section><h2>Activity</h2><p>{'Operation running; refresh for updates.' if busy else 'Idle'}</p><pre>{html.escape(recent)}</pre><a href="/">Refresh</a></section></main></html>""")
     def do_POST(self):
         global recent
         if not self.valid_host() or self.path!="/": self.send_error(403); return
@@ -43,12 +78,14 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError: self.send_error(400); return
         if not 0<n<=4096: self.send_error(400); return
         f=urllib.parse.parse_qs(self.rfile.read(n).decode(),strict_parsing=False)
-        if not secrets.compare_digest(f.get("token",[""])[0],TOKEN) or f.get("confirmed")!=["yes"]:
+        if not secrets.compare_digest(f.get("token",[""])[0],TOKEN):
             self.send_error(403); return
         action=f.get("action",[""])[0]
-        if action not in ("publish","connect","disconnect","shutdown"): self.send_error(400); return
+        if action not in ("publish","connect","disconnect","shutdown") and action not in UPDATE_ACTIONS: self.send_error(400); return
+        if action not in UPDATE_ACTIONS and f.get("confirmed")!=["yes"]: self.send_error(403); return
         if not lock.acquire(False): self.send_error(409,"Operation running"); return
         recent="Starting "+action
         threading.Thread(target=worker,args=(action,),daemon=True).start()
         self.send_response(303); self.send_header("Location","/"); self.end_headers()
-ThreadingHTTPServer(("127.0.0.1",8080),Handler).serve_forever()
+if __name__=="__main__":
+    ThreadingHTTPServer(("127.0.0.1",8080),Handler).serve_forever()
