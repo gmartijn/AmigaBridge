@@ -118,7 +118,7 @@ class FTPTests(unittest.TestCase):
             self.assertIn(setting, config)
         rules = ftp.rules(entry, True)
         self.assertIn("delete table inet amigabridge_ftp",rules)
-        self.assertIn('iifname "wlan0" ip saddr 192.168.1.0/24 ip daddr 192.168.1.23 accept',rules)
+        self.assertIn('iifname "wlan0" ip saddr 192.168.1.0/24 ip daddr 192.168.1.23 counter accept',rules)
         self.assertIn("tcp dport { 21, 50000-50009 } drop",rules)
 
     def test_brand(self):
