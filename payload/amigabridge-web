@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Loopback dashboard behind the authenticated LAN gateway or SSH tunnel."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import base64, html, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
+import base64, html, ipaddress, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
 from pathlib import Path
 TOKEN=secrets.token_urlsafe(32)
 CMD="/usr/local/sbin/amigabridge"
@@ -23,6 +23,7 @@ DIRECT_MOUNT=Path("/srv/amigabridge-direct/usb")
 FTP_USERS=Path("/etc/amigabridge/ftp-users")
 MAX_SCAN=4000
 MAX_ROWS=50
+PRIVATE_LAN=tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))
 ACTIVE_PHASES={"preparing","checking","creating","copying","verifying","archiving","reconnecting"}
 
 def safe(value):
@@ -228,6 +229,42 @@ def transfer_panel(queue,state):
         table='<p class="note">The incoming queue is empty.</p>'
     return f'<h3>Incoming queue</h3><p>{prefix}{queue["count"]} files · {prefix.lower()}{size_text(queue["bytes"])} · {queue["open"]} observed open for writing</p>{table}<p class="note">Upload sizes update while files arrive. FTP/SMB do not reliably provide a total upload size here; an unopened file is not proof that its upload finished.</p><h3>USB synchronization</h3>{sync}'
 
+def wifi_ip():
+    """Report assigned private wlan0 addresses, not the HTTP Host or client IP."""
+    try:
+        result=subprocess.run(["ip","-j","-4","addr","show","dev","wlan0"],
+                              capture_output=True,text=True,timeout=2,check=True)
+        info=json.loads(result.stdout)
+        if not isinstance(info,list): return "Unavailable"
+        addresses=set()
+        for interface in info:
+            if not isinstance(interface,dict) or interface.get("ifname")!="wlan0": continue
+            for addr in interface.get("addr_info",[]):
+                if not isinstance(addr,dict) or addr.get("family")!="inet" or addr.get("scope")!="global": continue
+                try: ip=ipaddress.IPv4Address(addr.get("local"))
+                except (ValueError,TypeError): continue
+                if any(ip in network for network in PRIVATE_LAN): addresses.add(ip)
+        return ", ".join(map(str,sorted(addresses))) or "Not assigned"
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        return "Unavailable"
+
+def ftp_state():
+    try:
+        result=subprocess.run(["systemctl","is-active","--quiet","amigabridge-ftp.service"],
+                              capture_output=True,timeout=2)
+        return result.returncode==0
+    except (OSError,subprocess.SubprocessError):
+        return None
+
+def status_rows(status):
+    rows=[]
+    for line in status.splitlines():
+        label,sep,value=line.partition(": ")
+        if not sep: continue
+        tone=("connected" if value=="connected (writable)" else "disconnected") if label=="USB" else ""
+        rows.append(f'<dt>{safe(label)}</dt><dd class="{tone}">{safe(value)}</dd>')
+    return "".join(rows)
+
 def live_snapshot():
     queue=queue_snapshot()
     state=progress_state()
@@ -235,7 +272,174 @@ def live_snapshot():
     idle=idle_state()
     busy=lock.locked() or state.get("phase") in ACTIVE_PHASES or (mode!="queue" and idle.get("phase")=="returning")
     return {"html":direct_panel(mode,idle)+transfer_panel(queue,state),"busy":busy,"usb":usb_status(queue,mode),
-            "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file()}
+            "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file(),"lan_ip":wifi_ip(),"ftp_active":ftp_state()}
+
+WORKBENCH_CSS="""
+:root {
+  color-scheme: light;
+  --desk: #345b8b; --navy: #18395f; --blue: #315e92; --ink: #172432;
+  --panel: #deded7; --paper: #f3f2e9; --edge: #6a7074; --light: #fffef5;
+  --accent: #e9aa45; --green: #245c3e; --danger: #8e2b26;
+  font: 15px/1.45 "Lucida Console", "Liberation Mono", "Courier New", monospace;
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); background: var(--desk); }
+button, input { font: inherit }
+a { color: #163f78; text-decoration-thickness: 1px; text-underline-offset: 3px }
+a:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 3px solid #e6a233; outline-offset: 3px;
+}
+.screenbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 48px; padding: 8px 20px; background: var(--panel);
+  border-bottom: 3px solid #1c344d; box-shadow: inset 0 2px var(--light), inset 0 -2px #959c9c;
+}
+.screen-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.screen-title h1 { font-size: 19px; line-height: 1.15; margin: 0; font-weight: 900; }
+.screen-sub { color: #465665; font-size: 12px; }
+.screen-mark { width: 23px; height: 23px; background: var(--navy); border: 2px solid #132a42;
+  box-shadow: inset 2px 2px #6f9abc, inset -2px -2px #102e4c; position: relative; flex: none; }
+.screen-mark::after { content: ""; position: absolute; width: 9px; height: 13px;
+  border-left: 4px solid var(--accent); border-bottom: 4px solid var(--accent); top: 3px; left: 6px; transform: skew(-18deg); }
+.screen-info { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+.network-value { background: var(--paper); border: 1px solid #91989c; box-shadow: inset 1px 1px #657178;
+  padding: 4px 9px; display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; overflow-wrap: anywhere; }
+.network-label { font-weight: bold; color: #334d69 }
+#lan-ip { font-weight: bold; }
+.desktop { max-width: 1480px; margin: 0 auto; display: grid; grid-template-columns: 134px minmax(0, 1fr);
+  gap: 22px; padding: 28px 25px 32px; align-items: start; }
+.drawers { display: grid; gap: 13px; justify-items: stretch; position: sticky; top: 18px; }
+.brand-logo { display: block; max-width: 115px; max-height: 60px; object-fit: contain; margin: 5px auto 13px; }
+.wordmark { color: #fff5d8; font: bold italic 28px/1 system-ui,sans-serif; display: flex; gap: 6px;
+  align-items: center; justify-content: center; letter-spacing: -1px; }
+.brand-bars { width: 8px; height: 25px; display: inline-block; transform: skew(-12deg);
+  background: linear-gradient(to bottom,#ed845c 0 33%,#f2c76f 33% 66%,#79bdc7 66%); }
+.drawer { display: grid; justify-items: center; gap: 6px; padding: 8px 2px;
+  color: #fff; text-align: center; text-decoration: none; font-size: 12px; font-weight: bold; }
+.drawer:hover, .drawer:focus-visible { background: #254873; }
+.drawer-label { background: #254873; box-shadow: 1px 1px #1c385b; padding: 2px 5px; }
+.drawer-icon { width: 48px; height: 36px; position: relative; display: block; background: #e4e3d8;
+  border: 2px solid #172e48; box-shadow: inset 2px 2px #fffef5, inset -3px -3px #8997a2, 3px 3px #24466b; }
+.icon-system::before { content: ""; position: absolute; background: #475e7a; width: 34px; height: 12px; left: 5px; top: 5px;
+  border: 1px solid #213851; box-shadow: inset 2px 2px #778ca5; }
+.icon-system::after { content: ""; position: absolute; left: 7px; bottom: 5px; width: 8px; height: 4px; background: #e6a23e; box-shadow: 12px 0 #4a936b; }
+.icon-transfer { background: #eac57b; height: 31px; margin-top: 5px; }
+.icon-transfer::before { content: ""; position: absolute; top: -8px; left: -2px; width: 22px; height: 8px; background: #eac57b; border: 2px solid #172e48; border-bottom: 0; }
+.icon-transfer::after { content: "↓ ↑"; position: absolute; left: 10px; top: 3px; font-size: 16px; color: #193d66; font-weight: bold; line-height: 1; }
+.icon-usb::before { content: ""; width: 19px; height: 22px; position: absolute; top: -5px; left: 12px;
+  background: #7288a2; border: 2px solid #172e48; box-shadow: inset 3px 0 #a9bdcb; }
+.icon-usb::after { content: ""; width: 11px; height: 5px; position: absolute; top: 2px; left: 16px; background: #263d56; border-left: 2px solid var(--accent); border-right: 2px solid var(--accent); }
+.icon-update::after { content: "↻"; position: absolute; inset: 0; text-align: center; font: bold 31px/32px system-ui,sans-serif; color: #345b8b; }
+.icon-activity::before { content: ""; position:absolute; inset:4px 8px; background: #1b3854; border: 1px solid #122640;
+  box-shadow: inset 2px 2px #496b8c; }
+.icon-activity::after { content: ">_"; position: absolute; left: 13px; top: 7px; color: #f1be60; font-weight: bold; font-size: 15px; }
+.content-grid { display: grid; grid-template-columns: minmax(300px,.8fr) minmax(0,1.4fr); gap: 18px; min-width: 0; align-items: start; }
+.column { display: grid; align-content: start; gap: 18px; min-width: 0; }
+.window { min-width: 0; background: var(--panel); border: 2px solid #172e48; padding: 3px;
+  box-shadow: inset 1px 1px var(--light), inset -2px -2px #78828a, 4px 4px 0 #24466b;
+  scroll-margin-top: 14px; }
+.window:target { outline: 3px solid var(--accent); outline-offset: 3px; }
+.titlebar { display: flex; align-items: center; gap: 9px; background: var(--blue); color: #fffef5; min-height: 33px;
+  padding: 5px 9px; border: 1px solid #18395f; box-shadow: inset 1px 1px #83a1bc; }
+.titlebar::before { content: ""; display: block; flex: none; width: 13px; height: 13px; background: #eac57b;
+  border: 1px solid #17395b; box-shadow: inset 2px 2px #fff0c9, inset -2px -2px #a98749; }
+.titlebar h2 { font-size: 15px; margin: 0; line-height: 1.4; font-weight: bold; }
+.window-body { padding: 15px 14px 14px; min-width: 0; }
+.window-body > :first-child { margin-top: 0; }
+.window-body > :last-child { margin-bottom: 0; }
+h3 { font-size: 14px; margin: 19px 0 8px; color: var(--navy); padding-bottom: 5px; border-bottom: 1px solid #aeb9bd; }
+p { margin: 8px 0 12px; overflow-wrap: anywhere; }
+.note { font-size: 12px; color: #425461; }
+.status-grid { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 0; margin: 0 0 15px;
+  background: var(--paper); border: 1px solid #7d8588; box-shadow: inset 1px 1px #949a9b; font-size: 13px; }
+.status-grid dt, .status-grid dd { padding: 8px 9px; margin: 0; border-bottom: 1px solid #c6c7bd; overflow-wrap: anywhere; }
+.status-grid dt { color: #455665; font-weight: bold; }
+.status-grid dd { font-weight: bold; min-width: 0; }
+.status-grid dt:last-of-type, .status-grid dd:last-of-type { border: 0; }
+.status-grid .connected { color: var(--green); }
+.status-grid .disconnected { color: #85411c; }
+.status-grid .connected::before, .status-grid .disconnected::before { content: ""; display: inline-block; width: 8px; height: 8px;
+  background: currentColor; margin-right: 6px; outline: 1px solid #59605a; }
+.services { font-size: 12px; line-height: 1.65; }
+.services p { margin: 7px 0; }
+code { overflow-wrap: anywhere; font-size: .96em; }
+button { min-height: 38px; background: #d9dbd5; border: 1px solid #4f5b62; border-radius: 0; padding: 8px 10px;
+  box-shadow: inset 2px 2px #fffef6, inset -2px -2px #8d999e; color: #172c41; font-size: 13px;
+  font-weight: bold; cursor: pointer; text-align: center; overflow-wrap: anywhere; }
+button:hover:not(:disabled) { background: #f4e3bd; }
+button:active:not(:disabled) { box-shadow: inset 2px 2px #8d999e, inset -2px -2px #fffef6; }
+button:disabled { color: #70797d; cursor: not-allowed; }
+button[hidden] { display: none; }
+button.primary { background: #e9bd73; }
+button.primary:hover:not(:disabled) { background: #f3d9a2; }
+button.secondary { grid-column: 1 / -1; }
+.controls { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.confirmation { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; font-weight: bold;
+  border: 1px solid #979d96; background: var(--paper); padding: 10px; margin: 0 0 13px; cursor: pointer; }
+.confirmation input { margin: 2px 0 0; flex: none; width: 18px; height: 18px; accent-color: var(--blue); }
+.safety { font-size: 12px; color: #334652; border-left: 4px solid #bb8740; padding-left: 10px; margin-bottom: 14px; }
+details { margin: 12px 0 0; border-top: 1px solid #aeb9bd; padding-top: 9px; }
+summary { color: #254873; font-size: 13px; font-weight: bold; cursor: pointer; }
+details p { font-size: 12px; }
+.transfer-toolbar { display: flex; align-items: baseline; justify-content: space-between; gap: 7px; flex-wrap: wrap;
+  border-bottom: 1px solid #aaaeb0; padding-bottom: 8px; margin-bottom: 10px; }
+.transfer-toolbar p { margin: 0; }
+.transfer-state,.file-current { overflow-wrap: anywhere; }
+.receiving,.running { color: #79500d; }
+.waiting { color: #445665; }
+.success { color: var(--green); }
+.failure { color: var(--danger); }
+#transfer-content > p.running,#transfer-content > p.failure,#transfer-content > p.success {
+  padding: 10px; background: var(--paper); border-left: 4px solid currentColor; }
+progress { display: block; width: 100%; height: 19px; border: 1px solid #5b6872; background: #f9f8ef; border-radius: 0;
+  accent-color: var(--blue); }
+progress::-webkit-progress-bar { background: #f9f8ef; box-shadow: inset 2px 2px #aeb4b6; }
+progress::-webkit-progress-value { background: repeating-linear-gradient(90deg, #315e92 0 11px,#46729f 11px 13px); }
+progress::-moz-progress-bar { background: #315e92; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 310px; }
+th,td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #c8c9c0; vertical-align: top; }
+th { position: sticky; top: 0; background: #c1ccd3; color: #243f5b; border-bottom: 1px solid #8797a2; }
+td { background: #f6f5ee; }
+tr:nth-child(even) td { background: #eaece5; }
+.file-name { overflow-wrap: anywhere; word-break: break-word; max-width: 310px; }
+.file-size { white-space: nowrap; }
+.table-wrap { overflow: auto; max-height: 360px; border: 1px solid #77858c; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 9px 0 0; font-size: 12px; line-height: 1.55; }
+.console { background: #172d44; color: #e6ead9; border: 1px solid #101e2b; box-shadow: inset 2px 2px #334e68; padding: 12px;
+  max-height: 260px; overflow: auto; min-height: 46px; }
+.activity-head { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
+.activity-head p { margin: 0; font-weight: bold; font-size: 13px; }
+.activity-head a { font-size: 12px; }
+.update-info { font-size: 13px; line-height: 1.7; margin: 0; }
+.update-message { background: var(--paper); padding: 9px; border: 1px solid #8e9ba2; margin-bottom: 12px; }
+.update-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 1050px) {
+  .desktop { grid-template-columns: 105px minmax(0,1fr); gap: 14px; padding: 20px 15px 28px; }
+  .content-grid { grid-template-columns: minmax(250px,.85fr) minmax(0,1.15fr); gap: 13px; }
+  .column { gap: 13px; }
+  .window-body { padding: 12px 10px; }
+}
+@media (max-width: 810px) {
+  .desktop { display: block; padding: 16px 13px 22px; }
+  .drawers { position: static; display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 4px 12px; padding-bottom: 14px; }
+  .brand-logo { margin: 4px 10px 4px 0; }
+  .drawer { min-width: 65px; padding: 4px 2px; }
+  .drawer-icon { width: 43px; }
+  .content-grid { grid-template-columns: minmax(0,1fr); gap: 17px; }
+  .column { display: contents; }
+  #system { order: 0; } #transfers { order: 1; } #usb { order: 2; } #updates { order: 3; } #activity { order: 4; }
+  .screenbar { padding: 8px 13px; flex-wrap: wrap; }
+  .screen-sub { font-size: 11px; }
+  .screen-info { gap: 8px; }
+}
+@media (max-width: 390px) {
+  .controls { grid-template-columns: 1fr; }
+  .drawer-label { font-size: 11px; }
+  .screen-title h1 { font-size: 18px; }
+  .screen-sub { font-size: 10px; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+"""
 
 POLL_SCRIPT="""<script nonce="{nonce}">
 (function() {{
@@ -248,7 +452,20 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         if (!response.ok) throw new Error('HTTP '+response.status);
         const snapshot=await response.json();
         panel.innerHTML=snapshot.html;
-        document.getElementById('usb-status').textContent=snapshot.usb;
+        const status=document.getElementById('usb-status');
+        const rows=document.createDocumentFragment();
+        snapshot.usb.split('\\n').forEach(line=>{{
+          const split=line.indexOf(': ');
+          if (split<0) return;
+          const label=line.slice(0,split), value=line.slice(split+2);
+          const dt=document.createElement('dt'), dd=document.createElement('dd');
+          dt.textContent=label; dd.textContent=value;
+          if(label==='USB') dd.className=value==='connected (writable)'?'connected':'disconnected';
+          rows.append(dt,dd);
+        }});
+        status.replaceChildren(rows);
+        document.getElementById('lan-ip').textContent=snapshot.lan_ip || 'Unavailable';
+        document.getElementById('ftp-state').textContent=snapshot.ftp_active===true?'Active · port 21 · amigaftp (unencrypted)':snapshot.ftp_active===false?'Inactive · optional legacy transfer':'Status unavailable';
         document.getElementById('activity-state').textContent=snapshot.busy?'Operation running':'Idle';
         document.getElementById('activity-log').textContent=snapshot.activity;
         document.querySelectorAll('button[data-operation]').forEach(button=>{{
@@ -295,7 +512,7 @@ def update_panel(busy):
     disabled="disabled" if busy else ""
     toggle="disable-update" if enabled else "enable-update"
     label="Disable automatic updates" if enabled else "Enable automatic updates"
-    return f"""<section><h2>Software updates</h2><p>Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre>{message}</pre><form method="post"><input type="hidden" name="token" value="{TOKEN}"><button data-operation name="action" value="update" {disabled}>Check &amp; install now</button><button data-operation name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></section>"""
+    return f"""<section id="updates" class="window" aria-labelledby="updates-title"><header class="titlebar"><h2 id="updates-title">Software updates</h2></header><div class="window-body"><p class="update-info">Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre class="update-message">{message}</pre><form class="update-controls" method="post"><input type="hidden" name="token" value="{TOKEN}"><button class="primary" data-operation name="action" value="update" {disabled}>Check &amp; install now</button><button data-operation name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></div></section>"""
 
 def worker(command):
     global recent
@@ -333,14 +550,39 @@ class Handler(BaseHTTPRequestHandler):
         for action,label,mode in actions:
             matches=not mode or (snapshot["mode"]!="queue" if mode=="direct" else snapshot["mode"]=="queue")
             disabled=busy or not matches or (action.startswith("direct-start") and not snapshot["ftp_configured"])
-            forms+=f'<button data-operation data-mode="{mode}" name="action" value="{action}" {"hidden" if not matches else ""} {"disabled" if disabled else ""}>{label}</button>' 
-        ftp=subprocess.run(["systemctl","is-active","--quiet","amigabridge-ftp.service"],capture_output=True).returncode==0
+            style="primary secondary" if action in ("publish","direct-end") else "secondary" if action=="shutdown" else ""
+            forms+=f'<button class="{style}" data-operation data-mode="{mode}" name="action" value="{action}" {"hidden" if not matches else ""} {"disabled" if disabled else ""}>{label}</button>'
+        ftp=snapshot.get("ftp_active")
+        ftp_label="Active · port 21 · amigaftp (unencrypted)" if ftp is True else "Inactive · optional legacy transfer" if ftp is False else "Status unavailable"
+        drawers="".join(f'<a class="drawer" href="#{target}"><span class="drawer-icon icon-{icon}" aria-hidden="true"></span><span class="drawer-label">{label}</span></a>' for target,icon,label in (
+            ("system","system","System"),("transfers","transfer","Transfers"),("usb","usb","USB control"),("updates","update","Updates"),("activity","activity","Activity")))
         self.page(200,f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AmigaBridge</title>
-<style>body{{background:#121c29;color:#e5edf5;font:16px system-ui;margin:0}}main{{max-width:680px;margin:40px auto;padding:24px}}section{{background:#203044;padding:20px;border-radius:12px;margin:18px 0}}h1{{font-size:32px;margin:0}}p{{line-height:1.55}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:#b5d7e9}}button{{background:#b4d7b6;color:#10271a;border:0;border-radius:8px;padding:12px 16px;margin:6px;cursor:pointer;font-weight:600}}button:disabled{{opacity:.4}}button[hidden]{{display:none}}a{{color:#a7d5ff}}label{{display:block;margin:10px 0}}.brand-logo{{display:block;max-width:230px;max-height:92px;margin-bottom:16px}}.wordmark{{font:bold italic 52px/1 system-ui,sans-serif;letter-spacing:-4px;color:#f5e9d1;display:flex;align-items:center;gap:14px}}.brand-bars{{width:12px;height:40px;display:inline-block;background:linear-gradient(to bottom,#ed845c 0 33%,#f2c76f 33% 66%,#79bdc7 66%);transform:skew(-12deg)}}.note{{font-size:14px;color:#b5d7e9}}code{{overflow-wrap:anywhere}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{text-align:left;padding:10px 6px;border-bottom:1px solid #394d63;vertical-align:top}}th{{color:#b5d7e9}}.file-name{{overflow-wrap:anywhere;word-break:break-word;max-width:320px}}.file-size{{white-space:nowrap}}.table-wrap{{overflow-x:auto;max-height:420px;overflow-y:auto}}.transfer-state,.file-current{{overflow-wrap:anywhere}}.receiving,.running{{color:#f2c76f}}.waiting{{color:#b5d7e9}}.success{{color:#b4d7b6}}.failure{{color:#ffaaa3}}progress{{width:100%;height:18px;accent-color:#b4d7b6}}h3{{margin:22px 0 8px}}</style>
-<main>{branding()}<h1>AmigaBridge</h1><p>THEA1200 • Writable wireless USB storage</p><section><pre id="usb-status">{safe(snapshot["usb"])}</pre><p>SMB: <b>\\\\amigabridge\\incoming</b></p><p>FTP: {'Enabled • port 21 • user amigaftp (unencrypted)' if ftp else 'Disabled • optional legacy transfer'}</p></section>
-<section><h2>Transfers</h2><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></section>
-<section><h2>USB management</h2><p>Complete all SMB and FTP file copies and safely eject the virtual drive in THEA1200 before publishing, switching modes, disconnecting or shutting down. Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Choose auto return to reconnect after 60 seconds with no FTP traffic or clients, or manual return for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p><form method="post"><input type="hidden" name="token" value="{TOKEN}"><label><input type="checkbox" name="confirmed" value="yes" required> Transfers finished and drive safely ejected (or not connected).</label>{forms}</form></section>
-{update_panel(busy)}<section><h2>Activity</h2><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><pre id="activity-log">{safe(recent)}</pre><a href="/">Refresh</a></section></main>{POLL_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
+<style>{WORKBENCH_CSS}</style>
+<header class="screenbar">
+<div class="screen-title"><span class="screen-mark" aria-hidden="true"></span><div><h1>AmigaBridge</h1><div class="screen-sub">THEA1200 wireless USB manager</div></div></div>
+<div class="screen-info"><div class="network-value"><span class="network-label">Wi-Fi IP</span><span id="lan-ip">{safe(snapshot.get("lan_ip","Unavailable"))}</span></div></div>
+</header>
+<main class="desktop">
+<nav class="drawers" aria-label="Desktop drawers">{branding()}{drawers}</nav>
+<div class="content-grid">
+<div class="column">
+<section id="system" class="window" aria-labelledby="system-title"><header class="titlebar"><h2 id="system-title">System information</h2></header>
+<div class="window-body"><dl id="usb-status" class="status-grid">{status_rows(snapshot["usb"])}</dl>
+<div class="services"><p><b>SMB</b><br><code>\\\\amigabridge\\incoming</code></p><p><b>FTP</b><br><span id="ftp-state">{safe(ftp_label)}</span></p></div></div></section>
+<section id="usb" class="window" aria-labelledby="usb-title"><header class="titlebar"><h2 id="usb-title">USB management</h2></header><div class="window-body">
+<p class="safety">Complete all file copies and safely eject USB before switching modes, syncing or shutting down. Direct FTP disconnects USB and can overwrite or delete Amiga files.</p>
+<form method="post"><input type="hidden" name="token" value="{TOKEN}"><label class="confirmation"><input type="checkbox" name="confirmed" value="yes" required><span>Transfers finished and USB safely ejected (or disconnected).</span></label><div class="controls">{forms}</div></form>
+<details><summary>About queued and Direct FTP modes</summary><p>Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Auto return reconnects after 60 seconds with no FTP traffic or clients. Manual return is useful for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p></details>
+</div></section>
+</div>
+<div class="column">
+<section id="transfers" class="window" aria-labelledby="transfers-title"><header class="titlebar"><h2 id="transfers-title">Transfers</h2></header>
+<div class="window-body"><div class="transfer-toolbar"><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p></div><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></div></section>
+{update_panel(busy)}
+<section id="activity" class="window" aria-labelledby="activity-title"><header class="titlebar"><h2 id="activity-title">Activity</h2></header>
+<div class="window-body"><div class="activity-head"><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><a href="/">Refresh</a></div><pre id="activity-log" class="console">{safe(snapshot["activity"])}</pre></div></section>
+</div>
+</div></main>{POLL_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
     def do_POST(self):
         global recent
         if not self.valid_host() or self.path!="/": self.send_error(403); return
