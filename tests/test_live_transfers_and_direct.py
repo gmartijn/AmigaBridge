@@ -124,6 +124,30 @@ class DirectTests(unittest.TestCase):
         self.assertLess(events.index(("fsck.vfat","-a","-V","/dev/loop7")),events.index(("losetup","-d","/dev/loop7")))
         self.assertLess(events.index(("losetup","-d","/dev/loop7")),events.index(("verify_and_end",)))
 
+    def test_explicit_skip_backup_still_verifies_and_requires_offline(self):
+        self.marker.touch()
+        def execute(args,**kw):
+            if args[0]=="fsck.vfat": return subprocess.CompletedProcess(args,1)
+            return subprocess.CompletedProcess(args,0,"inactive\n","")
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run") as run,patch.object(bridge.subprocess,"run",side_effect=execute),patch.object(bridge,"attach") as attach,patch.object(bridge.shutil,"disk_usage",side_effect=AssertionError("Skip must not check backup space")):
+            with self.assertRaisesRegex(RuntimeError,"FAT32 check failed"):
+                bridge.direct_repair(skip_backup=True)
+            attach.assert_not_called()
+            self.assertFalse(any(c.args[0]=="cp" for c in run.call_args_list))
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(list(self.root.glob("fat32-recovery-*")))
+        self.mounted=True
+        with patch.object(bridge,"loop") as loop:
+            with self.assertRaisesRegex(RuntimeError,"still in use"):
+                bridge.direct_repair(skip_backup=True)
+            loop.assert_not_called()
+
+    def test_skip_backup_rejected_for_unrelated_command(self):
+        with patch.object(bridge.sys,"argv",["amigabridge","connect","--skip-backup"]),patch.object(bridge,"attach") as attach:
+            with self.assertRaises(SystemExit) as exc: bridge.main()
+            self.assertEqual(exc.exception.code,2)
+            attach.assert_not_called()
+
     def test_direct_repair_refuses_busy_image(self):
         self.marker.touch()
         self.mounted=True
@@ -242,8 +266,35 @@ class LiveTests(unittest.TestCase):
             self.assertLessEqual(snap["count"],5)
             self.assertLessEqual(len(snap["rows"]),2)
 
+    def test_wifi_ip_reports_only_assigned_private_wifi_addresses(self):
+        def addr(ip,scope="global",family="inet"):
+            return {"family":family,"scope":scope,"local":ip}
+        info=[{"ifname":"eth0","addr_info":[addr("10.0.0.9")]},
+              {"ifname":"wlan0","addr_info":[addr("192.168.1.23"),addr("10.0.0.5"),
+                addr("192.168.1.23"),addr("8.8.8.8"),addr("169.254.1.5","link"),
+                addr("2001:db8::1",family="inet6"),addr("<script>")]}]
+        with patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(info),"")) as run:
+            self.assertEqual(web.wifi_ip(),"10.0.0.5, 192.168.1.23")
+            self.assertEqual(run.call_args.args[0],["ip","-j","-4","addr","show","dev","wlan0"])
+            self.assertEqual(run.call_args.kwargs["timeout"],2)
+
+    def test_wifi_ip_missing_or_unavailable(self):
+        with patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0,'[]',"")):
+            self.assertEqual(web.wifi_ip(),"Not assigned")
+        for value in ("not json", "null"):
+            with patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0,value,"")):
+                self.assertEqual(web.wifi_ip(),"Unavailable")
+        with patch.object(web.subprocess,"run",side_effect=subprocess.TimeoutExpired("ip",2)):
+            self.assertEqual(web.wifi_ip(),"Unavailable")
+
+    def test_status_rows_escape_data_and_keep_connection_label(self):
+        page=web.status_rows("USB: connected (writable)\nImage: <script>\nMode: Direct FTP")
+        self.assertIn('class="connected"',page)
+        self.assertIn("&lt;script&gt;",page)
+        self.assertNotIn("<script>",page)
+
     def test_poll_endpoint_and_direct_actions_require_confirmation(self):
-        snapshot={"html":"<p>Ready</p>","busy":False,"usb":"USB: disconnected","activity":"Idle","mode":"queue","ftp_configured":True}
+        snapshot={"html":"<p>Ready</p>","busy":False,"usb":"USB: disconnected","activity":"Idle","mode":"queue","ftp_configured":True,"lan_ip":"192.168.1.23","ftp_active":True}
         server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
         t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
         self.addCleanup(server.server_close)
@@ -259,12 +310,20 @@ class LiveTests(unittest.TestCase):
             code,headers,body=request("GET","/")
             self.assertEqual(code,200)
             self.assertIn(b"Direct FTP (auto return)",body)
+            self.assertIn(b'Wi-Fi IP',body)
+            self.assertIn(b'id="lan-ip">192.168.1.23',body)
+            self.assertIn(b'class="window"',body)
+            self.assertIn(b'aria-label="Desktop drawers"',body)
+            self.assertIn(b'id="usb-status" class="status-grid"',body)
+            self.assertIn(b'FTP</b><br><span id="ftp-state">Active',body)
             self.assertIn(b"/?view=transfers",body)
             self.assertIn("script-src 'nonce-",headers["Content-Security-Policy"])
             code,headers,body=request("GET","/?view=transfers")
             self.assertEqual(code,200)
             self.assertEqual(json.loads(body),snapshot)
             self.assertEqual(headers["Cache-Control"],"no-store")
+            snapshot["lan_ip"]="192.168.1.24"
+            self.assertEqual(json.loads(request("GET","/?view=transfers")[2])["lan_ip"],"192.168.1.24")
             self.assertEqual(request("GET","/?view=transfers",host="evil.invalid")[0],404)
             self.assertEqual(request("POST","/",f"token={web.TOKEN}&action=direct-start")[0],403)
             self.assertEqual(request("POST","/","token=bad&action=direct-end&confirmed=yes")[0],403)

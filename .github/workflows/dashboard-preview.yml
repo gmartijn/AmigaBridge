@@ -1,0 +1,42 @@
+name: Dashboard browser tests and screenshots
+on:
+  pull_request:
+    paths:
+      - 'payload/amigabridge-web'
+      - 'scripts/dashboard-preview.py'
+      - 'tests/**'
+      - '.github/workflows/dashboard-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dashboard-preview-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run existing automated tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Prepare browser test dependencies
+        run: |
+          python3 -m venv .preview-venv
+          .preview-venv/bin/python -m pip install playwright==1.51.0
+          if ! command -v google-chrome && ! command -v google-chrome-stable; then
+            .preview-venv/bin/python -m playwright install --with-deps chromium
+          fi
+      - name: Capture desktop and mobile dashboard with sample data
+        run: .preview-venv/bin/python scripts/dashboard-preview.py
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: AmigaBridge-Workbench-screenshots
+          path: dist/dashboard-preview/*.png
+          if-no-files-found: error
+          retention-days: 30

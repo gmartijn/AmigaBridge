@@ -65,6 +65,18 @@ sudo bash scripts/enable-lan-web.sh
 
 Choose the dashboard password when prompted. This installs the gateway and creates the device certificate; it does not reformat or modify the USB image or transfer queue. Back up important saves before any system upgrade. The script assumes a dedicated AmigaBridge appliance and refuses to replace an independently enabled Nginx service.
 
+### Workbench-inspired management interface
+
+The management desktop uses original drawer-style shortcuts, beveled utility
+windows, and a responsive layout inspired by classic Amiga desktops. Select
+**System**, **Transfers**, **USB control**, **Updates**, or **Activity** to jump
+to the corresponding window. The top bar displays the current private Wi-Fi
+IPv4 address(es) assigned to `wlan0`, not the address used to open the
+browser. The IP, USB and FTP status refresh alongside transfer activity every
+five seconds. No external fonts, scripts, artwork or new services are needed.
+The optional dashboard browser-test workflow produces desktop and mobile PNG
+previews using synthetic transfer data (no real files or device access).
+
 ### Live transfer status
 
 The dashboard's **Transfers** section refreshes every five seconds without
@@ -289,8 +301,19 @@ not protect against SD failure; copy it to another device when possible.
 Allow several minutes (potentially much longer on a Pi Zero W). Keep power
 connected and ensure sufficient free SD space. If the backup fails, no
 repair is attempted. If there is insufficient space, arrange an offline
-backup to external storage and manual recovery instead. Automatic return
-continues to use read-only verification and never runs repair automatically.
+backup to external storage and manual recovery instead. If you already have a backup of the image, or accept the risk of losing
+damaged files, you can explicitly skip the new backup to save time:
+
+```sh
+sudo amigabridge direct-repair --skip-backup
+```
+
+This opt-in shortcut does not create a new repair copy. The same offline
+ownership checks, FAT32 repair, fresh read-only verification and USB
+interlock still apply. The normal command continues to back up first.
+Never interrupt an active filesystem repair or force USB online.
+Automatic return continues to use read-only verification and never runs
+repair automatically.
 
 ## Troubleshooting
 
