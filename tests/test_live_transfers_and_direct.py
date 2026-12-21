@@ -1,0 +1,265 @@
+import importlib.machinery
+import importlib.util
+import http.client
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch, call, Mock
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+
+def load(name,file):
+    loader=importlib.machinery.SourceFileLoader(name,str(ROOT/"payload"/file))
+    spec=importlib.util.spec_from_loader(name,loader)
+    module=importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+bridge=load("bridge_direct","amigabridge")
+web=load("web_live","amigabridge-web")
+ftp=load("ftp_direct","amigabridge-ftpctl")
+
+class DirectTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)
+        self.marker=self.root/"direct"
+        self.image=self.root/"amiga.img"
+        self.image.write_bytes(b"test")
+        self.mount=self.root/"usb"
+        self.mount.mkdir()
+        self.mounted=False
+        patches=patch.multiple(bridge,DIRECT=self.marker,IMAGE=self.image,DIRTY=self.root/"dirty",
+                               DIRECT_ROOT=self.root,DIRECT_MOUNT=self.mount,IDLE_STATUS=self.root/"idle.json",G=self.root/"gadget",
+                               LUN=self.root/"gadget"/"lun")
+        patches.start()
+        self.addCleanup(patches.stop)
+        self.ismount=patch.object(pathlib.Path,"is_mount",lambda path:self.mounted if path==self.mount else False)
+        self.ismount.start()
+        self.addCleanup(self.ismount.stop)
+
+    def test_interlock_blocks_attach_and_publish(self):
+        for mounted,marker in ((False,True),(True,False),(True,True)):
+            self.mounted=mounted
+            if marker:self.marker.touch()
+            else:self.marker.unlink(missing_ok=True)
+            with self.assertRaisesRegex(RuntimeError,"Direct FTP"):
+                bridge.attach()
+            with self.assertRaisesRegex(RuntimeError,"Direct FTP"):
+                bridge.publish()
+
+    def test_direct_start_detaches_then_mounts_then_starts_ftp(self):
+        events=[]
+        def run(*args,**kw):
+            events.append(args)
+            if args[0]=="mount":
+                self.assertTrue(self.marker.exists())
+                self.mounted=True
+            return subprocess.CompletedProcess(args,0,"","")
+        with patch.object(bridge,"ftp_enabled",return_value=True),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"prepare_direct_mountpoint"),patch.object(bridge.pwd,"getpwnam",return_value=Mock(pw_uid=999)),patch.object(bridge.grp,"getgrnam",return_value=Mock(gr_gid=1000)),patch.object(bridge,"detach",side_effect=lambda:events.append(("detach",))),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"check_direct_disk",side_effect=lambda dev:events.append(("check",dev))),patch.object(bridge,"run",side_effect=run):
+            bridge.direct_start(auto_return=False)
+        self.assertTrue(self.marker.exists())
+        self.assertTrue(self.mounted)
+        self.assertEqual(events[0],("systemctl","stop",bridge.FTP))
+        self.assertLess(events.index(("detach",)),events.index(("check","/dev/loop7")))
+        self.assertLess(events.index(("check","/dev/loop7")),next(i for i,e in enumerate(events) if e[0]=="mount"))
+        self.assertEqual(events[-1],("systemctl","start",bridge.FTP))
+
+    def test_direct_end_unmounts_and_checks_before_attach(self):
+        self.marker.touch()
+        self.mounted=True
+        events=[]
+        def run(*args,**kw):
+            events.append(args)
+            if args[0]=="findmnt": return subprocess.CompletedProcess(args,0,"/dev/loop7\n","")
+            if args[0]=="umount": self.mounted=False
+            return subprocess.CompletedProcess(args,0,"","")
+        def verify(dev):
+            self.assertFalse(self.mounted)
+            self.assertTrue(self.marker.exists())
+            events.append(("check",dev))
+        def attach():
+            self.assertFalse(self.marker.exists())
+            self.assertFalse(self.mounted)
+            events.append(("attach",))
+        with patch.object(bridge.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"active\n","")),patch.object(bridge,"direct_device",side_effect=["/dev/loop7",None]),patch.object(bridge,"run",side_effect=run),patch.object(bridge,"check_direct_disk",side_effect=verify),patch.object(bridge,"attach",side_effect=attach),patch.object(bridge,"ftp_enabled",return_value=True):
+            bridge.direct_end()
+        self.assertLess(events.index(("umount",self.mount)),events.index(("check","/dev/loop7")))
+        self.assertLess(events.index(("losetup","-d","/dev/loop7")),events.index(("attach",)))
+        self.assertEqual(events[-1],("systemctl","start","--no-block",bridge.FTP))
+
+    def test_failed_fat_check_leaves_interlock(self):
+        self.marker.touch()
+        with patch.object(bridge.subprocess,"run",return_value=subprocess.CompletedProcess([],3,"inactive\n","")),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"check_direct_disk",side_effect=RuntimeError("FAT failure")),patch.object(bridge,"run") as run,patch.object(bridge,"attach") as attach:
+            with self.assertRaisesRegex(RuntimeError,"FAT failure"):
+                bridge.direct_end()
+            attach.assert_not_called()
+            run.assert_called_with("losetup","-d","/dev/loop7")
+        self.assertTrue(self.marker.exists())
+
+    def test_boot_recovers_before_publishing(self):
+        self.marker.touch()
+        with patch.object(bridge,"direct_end") as end,patch.object(bridge,"publish") as publish:
+            bridge.boot_sync()
+            end.assert_called_once_with(reconnect=False,restart_ftp=False)
+            publish.assert_called_once()
+
+    def test_direct_ftp_jail_not_writable(self):
+        import ipaddress
+        settings=ftp.config(ipaddress.IPv4Interface("192.168.1.23/24"),pathlib.Path("/srv/amigabridge-direct"))
+        self.assertIn("local_root=/srv/amigabridge-direct",settings)
+        self.assertIn("chroot_local_user=YES",settings)
+        self.assertIn("allow_writeable_chroot=NO",settings)
+
+class LiveTests(unittest.TestCase):
+    def test_telemetry_byte_and_file_progress(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=pathlib.Path(root)/"progress.json"
+            with patch.object(bridge,"PROGRESS",path):
+                tracker=bridge.PublishProgress()
+                tracker.phase("copying","Copying",total_files=2,total_bytes=150)
+                tracker.begin_file("A.adf",100)
+                tracker.advance(50)
+                tracker.finish_file(True)
+                tracker.begin_file("B.adf",50)
+                tracker.finish_file(False)
+                tracker.phase("complete","Done",current_file="")
+                result=json.loads(path.read_text())
+                self.assertEqual(result["bytes_processed"],150)
+                self.assertEqual(result["done_files"],2)
+                self.assertEqual(result["copied_files"],1)
+                self.assertEqual(result["skipped_files"],1)
+
+    def test_queue_observes_writable_handles_and_escapes_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=pathlib.Path(root)
+            queue=root/"incoming";queue.mkdir()
+            file=queue/"<test>.adf";file.write_bytes(b"12345")
+            (queue/"done.adf").write_bytes(b"123")
+            (queue/"link").symlink_to(file)
+            proc=root/"proc";proc.mkdir()
+            pid=proc/"123";pid.mkdir()
+            (pid/"comm").write_text("vsftpd\n")
+            (pid/"fd").mkdir(); (pid/"fdinfo").mkdir()
+            (pid/"fd"/"4").symlink_to(file)
+            (pid/"fdinfo"/"4").write_text("flags:\t0100001\n")
+            snap=web.queue_snapshot(queue,proc)
+            self.assertEqual(snap["count"],2)
+            self.assertEqual(snap["bytes"],8)
+            self.assertEqual(snap["open"],1)
+            page=web.transfer_panel(snap,{})
+            self.assertIn("&lt;test&gt;.adf",page)
+            self.assertNotIn("<test>.adf",page)
+            self.assertIn("Open for writing (FTP)",page)
+
+    def test_bounded_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=pathlib.Path(root)
+            for i in range(10): (path/f"{i}.adf").touch()
+            snap=web.queue_snapshot(path,path/"missing",max_scan=5,max_rows=2)
+            self.assertTrue(snap["truncated"])
+            self.assertLessEqual(snap["count"],5)
+            self.assertLessEqual(len(snap["rows"]),2)
+
+    def test_poll_endpoint_and_direct_actions_require_confirmation(self):
+        snapshot={"html":"<p>Ready</p>","busy":False,"usb":"USB: disconnected","activity":"Idle","mode":"queue","ftp_configured":True}
+        server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def request(method,path,body=None,host="127.0.0.1:8080"):
+            conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+            conn.request(method,path,body,{"Host":host,"Content-Type":"application/x-www-form-urlencoded"})
+            response=conn.getresponse();data=response.read()
+            result=(response.status,dict(response.getheaders()),data)
+            conn.close()
+            return result
+        with patch.object(web,"live_snapshot",return_value=snapshot),patch.object(web,"update_panel",return_value=""),patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0)):
+            code,headers,body=request("GET","/")
+            self.assertEqual(code,200)
+            self.assertIn(b"Direct FTP (auto return)",body)
+            self.assertIn(b"/?view=transfers",body)
+            self.assertIn("script-src 'nonce-",headers["Content-Security-Policy"])
+            code,headers,body=request("GET","/?view=transfers")
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(body),snapshot)
+            self.assertEqual(headers["Cache-Control"],"no-store")
+            self.assertEqual(request("GET","/?view=transfers",host="evil.invalid")[0],404)
+            self.assertEqual(request("POST","/",f"token={web.TOKEN}&action=direct-start")[0],403)
+            self.assertEqual(request("POST","/","token=bad&action=direct-end&confirmed=yes")[0],403)
+
+
+class IdleReturnTests(unittest.TestCase):
+    def snap(self,packets=0,clients=0,data=False):
+        return {"counter":(packets,packets*80),"clients":clients,"data_active":data}
+
+    def test_waits_two_minutes_before_first_connection(self):
+        monitor=bridge.DirectIdle(0)
+        self.assertEqual(monitor.observe(self.snap(),0),("waiting",120))
+        self.assertEqual(monitor.observe(self.snap(),119),("waiting",1))
+        self.assertEqual(monitor.observe(self.snap(),120),("ready",0))
+
+    def test_sixty_seconds_from_last_incoming_packet(self):
+        monitor=bridge.DirectIdle(0)
+        monitor.observe(self.snap(1,1,True),0)
+        self.assertEqual(monitor.observe(self.snap(5),10),("countdown",60))
+        self.assertEqual(monitor.observe(self.snap(5),69),("countdown",1))
+        self.assertEqual(monitor.observe(self.snap(5),70),("ready",0))
+        self.assertEqual(monitor.observe(self.snap(6),71),("countdown",60))
+
+    def test_never_returns_while_client_or_file_active(self):
+        monitor=bridge.DirectIdle(0)
+        monitor.observe(self.snap(1,1),0)
+        self.assertEqual(monitor.observe(self.snap(1,1),600)[0],"client")
+        self.assertEqual(monitor.observe(self.snap(1,1,True),605),("active",60))
+        self.assertEqual(monitor.observe(self.snap(1),606),("countdown",59))
+
+    def test_no_return_if_connection_races_handoff(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(bridge,"CONTROLLER_LOCK",pathlib.Path(root)/"lock"),patch.object(bridge,"matching_session",return_value=True),patch.object(pathlib.Path,"is_mount",return_value=True),patch.object(bridge,"ftp_guard") as guard,patch.object(bridge.time,"sleep"),patch.object(bridge,"observe_ftp",return_value=self.snap(5,1)),patch.object(bridge,"direct_end") as end:
+                self.assertFalse(bridge.idle_handoff("a"*16,self.snap(5)))
+                end.assert_not_called()
+                self.assertEqual(guard.call_args_list,[call(True),call(False)])
+
+    def test_successful_handoff_checks_final_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=pathlib.Path(root)
+            with patch.object(bridge,"CONTROLLER_LOCK",root/"lock"),patch.object(bridge,"IDLE_STATUS",root/"idle.json"),patch.object(bridge,"matching_session",return_value=True),patch.object(pathlib.Path,"is_mount",return_value=True),patch.object(bridge,"ftp_guard") as guard,patch.object(bridge.time,"sleep"),patch.object(bridge,"observe_ftp",return_value=self.snap(10)),patch.object(bridge,"direct_end") as end:
+                self.assertTrue(bridge.idle_handoff("a"*16,self.snap(10)))
+                end.assert_called_once()
+                self.assertEqual(guard.call_args_list,[call(True),call(False)])
+                self.assertEqual(json.loads((root/"idle.json").read_text())["phase"],"returned")
+
+    def test_no_handoff_if_traffic_counter_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(bridge,"CONTROLLER_LOCK",pathlib.Path(root)/"lock"),patch.object(bridge,"matching_session",return_value=True),patch.object(pathlib.Path,"is_mount",return_value=True),patch.object(bridge,"ftp_guard"),patch.object(bridge.time,"sleep"),patch.object(bridge,"observe_ftp",return_value=self.snap(11)),patch.object(bridge,"direct_end") as end:
+                self.assertFalse(bridge.idle_handoff("a"*16,self.snap(10)))
+                end.assert_not_called()
+
+    def test_missing_counter_suspends_monitor(self):
+        with patch.object(bridge,"run",return_value=subprocess.CompletedProcess([],0,'{"nftables":[]}',"")):
+            with self.assertRaisesRegex(RuntimeError,"traffic counter"):
+                bridge.ftp_counter()
+
+    def test_ftp_counter_json_and_idle_timeout(self):
+        import ipaddress
+        data={"nftables":[{"rule":{"expr":[{"counter":{"packets":42,"bytes":4096}},{"accept":None}]}}]}
+        with patch.object(bridge,"run",return_value=subprocess.CompletedProcess([],0,json.dumps(data),"")):
+            self.assertEqual(bridge.ftp_counter(),(42,4096))
+        addr=ipaddress.IPv4Interface("192.168.1.23/24")
+        self.assertIn("idle_session_timeout=60",ftp.config(addr,ftp.DIRECT_ROOT,True))
+        self.assertIn("idle_session_timeout=300",ftp.config(addr))
+
+    def test_socket_table_ignores_listen_and_time_wait(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=pathlib.Path(root)/"tcp"
+            path.write_text("header\n 0: 00000000:0015 00000000:0000 0A rest\n 1: 00000000:0015 00000000:0000 06 rest\n 2: 00000000:0015 00000000:0000 01 rest\n 3: 00000000:C350 00000000:0000 01 rest\n")
+            self.assertEqual(bridge.ftp_sockets(path),(1,1))
+
+if __name__=="__main__":
+    unittest.main()

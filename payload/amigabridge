@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """AmigaBridge USB controller. Root-only; incoming SMB queue is separate from the writable USB disk."""
-import argparse, fcntl, hashlib, os, pathlib, shutil, subprocess, sys, tempfile, time
+import argparse, fcntl, grp, hashlib, json, os, pathlib, pwd, re, secrets, shutil, subprocess, sys, tempfile, time
 
 DATA = pathlib.Path("/var/lib/amigabridge")
 STAGE = pathlib.Path("/srv/amigabridge/incoming")
@@ -13,6 +13,16 @@ G = pathlib.Path("/sys/kernel/config/usb_gadget/amigabridge")
 LUN = G / "functions/mass_storage.usb0/lun.0"
 UDC_DIR = pathlib.Path("/sys/class/udc")
 WRITERS = ("smbd.service", "amigabridge-ftp.service")
+PROGRESS = pathlib.Path("/run/amigabridge-transfer.json")
+DIRECT = DATA / "direct-ftp"
+DIRECT_ROOT = pathlib.Path("/srv/amigabridge-direct")
+DIRECT_MOUNT = DIRECT_ROOT / "usb"
+FTP = "amigabridge-ftp.service"
+FTP_USERS = pathlib.Path("/etc/amigabridge/ftp-users")
+CONTROLLER_LOCK = pathlib.Path("/run/lock/amigabridge.lock")
+IDLE_STATUS = pathlib.Path("/run/amigabridge-direct-idle.json")
+DIRECT_IDLE_SECONDS = 60
+DIRECT_INITIAL_GRACE = 120
 def run(*args, **kw):
     return subprocess.run([str(x) for x in args], check=True, **kw)
 def write(path, value):
@@ -26,6 +36,8 @@ def detach():
     if (LUN/"file").exists():
         write(LUN/"file", "")
 def attach():
+    if direct_active():
+        raise RuntimeError("Direct FTP owns the USB image; exit Direct FTP mode first.")
     if DIRTY.exists() or not IMAGE.exists():
         raise RuntimeError("Image not ready; sync from the incoming share first.")
     if (G/"UDC").exists() and (G/"UDC").read_text().strip():
@@ -68,8 +80,324 @@ def attach():
         raise RuntimeError("No USB device controller: check Pi model, config.txt and cable.")
     write(G/"UDC",u[0].name)
     log("USB connected (writable).")
-def loop(image=IMAGE):
-    return run("losetup","--find","--show","--offset","1048576",image,stdout=subprocess.PIPE,text=True).stdout.strip()
+def loop(image=IMAGE,read_only=False):
+    args=["losetup","--find","--show","--offset","1048576"]
+    if read_only: args.append("--read-only")
+    return run(*args,image,stdout=subprocess.PIPE,text=True).stdout.strip()
+
+def direct_active():
+    return DIRECT.exists() or DIRECT_MOUNT.is_mount()
+
+def gadget_owns_image():
+    return any(path.exists() and path.read_text().strip() for path in (G/"UDC",LUN/"file"))
+
+def direct_device():
+    # Recover the actual association, never trust a stale /dev/loop number.
+    output=run("losetup","--associated",IMAGE,"--list","--noheadings","--output","NAME,OFFSET",
+               stdout=subprocess.PIPE,text=True).stdout
+    devices=[line.split() for line in output.splitlines() if line.strip()]
+    if not devices: return None
+    if len(devices)!=1 or len(devices[0])!=2 or not re.fullmatch(r"/dev/loop[0-9]+",devices[0][0]) or devices[0][1]!="1048576":
+        raise RuntimeError("Unexpected loop device association; refusing to attach or unmount USB image.")
+    return devices[0][0]
+
+def check_direct_disk(dev):
+    if subprocess.run(["fsck.vfat","-n",dev]).returncode!=0:
+        raise RuntimeError("FAT32 check failed; keep USB disconnected and preserve the image before repair.")
+
+def ftp_enabled():
+    return FTP_USERS.is_file() and subprocess.run(["systemctl","is-enabled","--quiet",FTP]).returncode==0
+
+def prepare_direct_mountpoint():
+    for path in (DIRECT_ROOT,DIRECT_MOUNT):
+        path.mkdir(mode=0o755,exist_ok=True)
+        if path.is_symlink() or path.stat().st_uid!=0 or path.stat().st_mode & 0o022:
+            raise RuntimeError("Direct FTP root and mountpoint must be root-owned and non-writable.")
+    if any(DIRECT_MOUNT.iterdir()):
+        raise RuntimeError("Direct USB mountpoint must be empty.")
+def direct_start(auto_return=True):
+    if direct_active(): raise RuntimeError("Direct FTP mode is already active or needs recovery.")
+    if DIRTY.exists() or not IMAGE.is_file():
+        raise RuntimeError("USB image is not ready; resolve synchronization errors before Direct FTP.")
+    if not ftp_enabled(): raise RuntimeError("Enable the optional FTP service first.")
+    if direct_device() is not None:
+        raise RuntimeError("USB image already has a loop device; refusing simultaneous access.")
+    # Validate the transfer account and mountpoint before disconnecting USB.
+    uid=pwd.getpwnam("amigaftp").pw_uid
+    gid=grp.getgrnam("amiga").gr_gid
+    prepare_direct_mountpoint()
+    run("systemctl","stop",FTP)
+    try:
+        detach()
+        if (G/"UDC").exists() and (G/"UDC").read_text().strip():
+            raise RuntimeError("USB device controller is still attached.")
+        if (LUN/"file").exists() and (LUN/"file").read_text().strip():
+            raise RuntimeError("USB mass storage still owns the image.")
+        # Persistent interlock is created before allowing Linux to mount the FAT image.
+        session=secrets.token_hex(8)
+        with DIRECT.open("x") as marker:
+            json.dump({"session":session,"auto_return":auto_return},marker)
+            marker.flush()
+            os.fsync(marker.fileno())
+        run("sync")
+        dev=loop()
+        check_direct_disk(dev)
+        run("mount","-t","vfat","-o",f"rw,utf8,uid={uid},gid={gid},fmask=0117,dmask=0007,nosuid,nodev,noexec",dev,DIRECT_MOUNT)
+        if not DIRECT_MOUNT.is_mount(): raise RuntimeError("Direct FTP mount could not be verified.")
+        run("systemctl","start",FTP)
+        log("Direct FTP ready at /usb. USB stays disconnected until Direct FTP is ended.")
+        if auto_return:
+            start_direct_watcher(session)
+        else:
+            idle_report(session,"manual","Automatic return disabled for this Direct FTP session.")
+    except BaseException:
+        # Never reconnect after a partial transition. Keep the marker and
+        # any mount for explicit recovery; the FTP renderer fails closed.
+        if DIRECT.exists():
+            run("systemctl","stop",FTP)
+        else:
+            run("systemctl","start","--no-block",FTP)
+        raise
+
+def direct_end(reconnect=True,restart_ftp=True):
+    if not DIRECT.exists():
+        if DIRECT_MOUNT.is_mount():
+            raise RuntimeError("Unexpected direct mount without ownership marker; refuse USB connection.")
+        if reconnect: raise RuntimeError("Direct FTP mode is not active.")
+        return
+    if gadget_owns_image():
+        raise RuntimeError("USB gadget still owns the image; refusing Direct FTP recovery.")
+    # In a boot transaction the FTP service can be queued but inactive. Do
+    # not cancel that pending start; it is ordered after boot synchronization.
+    state=subprocess.run(["systemctl","is-active",FTP],capture_output=True,text=True).stdout.strip()
+    if state in ("active","activating","reloading","deactivating"): run("systemctl","stop",FTP)
+    dev=direct_device()
+    if DIRECT_MOUNT.is_mount():
+        source=run("findmnt","-rn","-o","SOURCE","--mountpoint",DIRECT_MOUNT,
+                   stdout=subprocess.PIPE,text=True).stdout.strip()
+        if not dev or source!=dev:
+            raise RuntimeError("Direct FTP mount does not match the USB image; refusing to unmount.")
+        run("sync")
+        run("umount",DIRECT_MOUNT)
+        if DIRECT_MOUNT.is_mount(): raise RuntimeError("Direct FTP filesystem remains mounted.")
+    if dev is None: dev=loop(read_only=True)
+    try:
+        check_direct_disk(dev)
+    finally:
+        run("losetup","-d",dev)
+    if direct_device() is not None:
+        raise RuntimeError("USB loop device still associated; keep gadget disconnected.")
+    DIRECT.unlink()
+    run("sync")
+    try:
+        if reconnect: attach()
+        log("Direct FTP ended; subsequent FTP connections use the incoming queue.")
+    finally:
+        if restart_ftp and ftp_enabled():
+            run("systemctl","start","--no-block",FTP)
+
+def direct_record():
+    try:
+        record=json.loads(DIRECT.read_text())
+        if isinstance(record,dict): return record
+    except (OSError,ValueError):
+        pass
+    return {}
+
+def idle_report(session,phase,message,remaining=None,**extra):
+    record={"session":session,"pid":os.getpid(),"phase":phase,"message":message,"remaining":remaining,
+            "updated":time.time(),**extra}
+    temp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",dir=IDLE_STATUS.parent,prefix=".amigabridge-idle-",delete=False) as out:
+            temp=pathlib.Path(out.name)
+            json.dump(record,out)
+        os.replace(temp,IDLE_STATUS)
+    except OSError as exc:
+        log(f"Direct FTP monitoring status unavailable: {exc}")
+    finally:
+        if temp is not None:
+            try: temp.unlink(missing_ok=True)
+            except OSError: pass
+
+def ftp_counter():
+    """Count inbound packets in the dedicated, LAN-only FTP firewall rule."""
+    data=json.loads(run("nft","-j","list","table","inet","amigabridge_ftp",
+                        stdout=subprocess.PIPE,text=True,timeout=10).stdout)
+    counters=[]
+    for entry in data["nftables"]:
+        for expr in entry.get("rule",{}).get("expr",[]):
+            if "counter" in expr:
+                counter=expr["counter"]
+                counters.append((int(counter["packets"]),int(counter["bytes"])))
+    if len(counters)!=1:
+        raise RuntimeError("Cannot verify FTP traffic counter; automatic return suspended.")
+    return counters[0]
+
+def ftp_sockets(path=pathlib.Path("/proc/net/tcp")):
+    """IPv4 FTP control and passive data sockets that can still carry traffic."""
+    controls=data=0
+    for line in path.read_text().splitlines()[1:]:
+        fields=line.split()
+        if len(fields)<4: raise RuntimeError("Cannot inspect FTP sockets.")
+        port=int(fields[1].split(":")[1],16)
+        # Exclude listening, closed, and TIME_WAIT connections.
+        if fields[3] in ("0A","07","06"): continue
+        if port==21: controls+=1
+        elif 50000<=port<=50009: data+=1
+    return controls,data
+
+def ftp_processes():
+    """Identify all processes in the dedicated FTP service, including active workers."""
+    values=dict(line.split("=",1) for line in run("systemctl","show",FTP,
+        "--property=MainPID","--property=ControlGroup","--property=ActiveState",
+        stdout=subprocess.PIPE,text=True,timeout=10).stdout.splitlines() if "=" in line)
+    main=int(values.get("MainPID","0"))
+    if values.get("ActiveState")!="active" or main<=0:
+        raise RuntimeError("FTP service is not active; automatic return suspended.")
+    group=values.get("ControlGroup","")
+    cgroup=pathlib.Path("/sys/fs/cgroup")/group.lstrip("/")/"cgroup.procs"
+    if group and cgroup.is_file():
+        pids={int(pid) for pid in cgroup.read_text().split()}
+    else:
+        # Fallback for non-unified cgroup layouts.
+        pids=set()
+        todo=[main]
+        while todo:
+            pid=todo.pop()
+            if pid in pids: continue
+            pids.add(pid)
+            path=pathlib.Path(f"/proc/{pid}/task/{pid}/children")
+            try: todo.extend(int(child) for child in path.read_text().split())
+            except FileNotFoundError:
+                if pid==main: raise RuntimeError("FTP main process vanished.")
+    if main not in pids: raise RuntimeError("Cannot verify FTP worker ownership.")
+    return main,pids
+
+def ftp_has_open_files(pids):
+    """Check all FTP file handles; both downloads and uploads defer a handoff."""
+    prefix=str(DIRECT_MOUNT)+"/"
+    for pid in pids:
+        try:
+            for fd in pathlib.Path(f"/proc/{pid}/fd").iterdir():
+                try: target=os.readlink(fd)
+                except FileNotFoundError: continue
+                if target.startswith(prefix): return True
+        except FileNotFoundError:
+            continue
+    return False
+
+def observe_ftp():
+    counter=ftp_counter()
+    controls,data=ftp_sockets()
+    main,pids=ftp_processes()
+    return {"counter":counter,"clients":max(controls,len(pids-{main})),
+            "data_active":bool(data or ftp_has_open_files(pids))}
+
+class DirectIdle:
+    """Monotonic quiet timer. A live worker always blocks USB handoff."""
+    def __init__(self,now):
+        self.last_activity=now
+        self.last_counter=None
+        self.seen=False
+    def observe(self,snapshot,now):
+        changed=(snapshot["counter"]!=(0,0) if self.last_counter is None else snapshot["counter"]!=self.last_counter)
+        if changed or snapshot["data_active"] or (snapshot["clients"] and not self.seen):
+            self.last_activity=now
+            self.seen=True
+        self.last_counter=snapshot["counter"]
+        if snapshot["clients"]: self.seen=True
+        timeout=DIRECT_IDLE_SECONDS if self.seen else DIRECT_INITIAL_GRACE
+        remaining=max(0,int(timeout-(now-self.last_activity)+0.999))
+        if snapshot["data_active"]: return "active",DIRECT_IDLE_SECONDS
+        if snapshot["clients"]: return "client",remaining
+        return ("ready" if remaining==0 else "countdown" if self.seen else "waiting"),remaining
+
+def ftp_guard(enable):
+    """Briefly block NEW commands/connections during the final, locked check."""
+    table="amigabridge_ftp_guard"
+    exists=subprocess.run(["nft","list","table","inet",table],
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode==0
+    if not enable:
+        if exists: run("nft","delete","table","inet",table,timeout=10)
+        return
+    rules=(f"delete table inet {table}\n" if exists else "")
+    rules+=f"add table inet {table}\nadd chain inet {table} input {{ type filter hook input priority -10; policy accept; }}\nadd rule inet {table} input tcp dport 21 drop\n"
+    run("nft","-f","-",input=rules,text=True,timeout=10)
+
+def matching_session(session):
+    marker=direct_record()
+    return bool(marker.get("session")==session and marker.get("auto_return") is True)
+
+def idle_handoff(session,previous):
+    """Return only when the controller lock and a final no-client check agree."""
+    with CONTROLLER_LOCK.open("a") as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: return False
+        if not matching_session(session) or not DIRECT_MOUNT.is_mount(): return False
+        try:
+            ftp_guard(True)
+            time.sleep(1)
+            final=observe_ftp()
+            if final["clients"] or final["data_active"] or final["counter"]!=previous["counter"]:
+                return False
+            idle_report(session,"returning","FTP is idle; flushing and checking the USB filesystem",0)
+            direct_end()
+            idle_report(session,"returned","USB reconnected automatically after FTP inactivity",0)
+            return True
+        finally:
+            # FTP render also clears a stale guard in queue mode after a crash.
+            ftp_guard(False)
+
+def direct_watch(session):
+    tracker=DirectIdle(time.monotonic())
+    while matching_session(session) and DIRECT_MOUNT.is_mount():
+        try:
+            snapshot=observe_ftp()
+            phase,remaining=tracker.observe(snapshot,time.monotonic())
+            messages={"active":"FTP data/file transfer active; automatic return paused",
+                      "client":"Waiting for FTP clients to finish and disconnect",
+                      "countdown":"No FTP traffic or open sessions; USB returns after 60 seconds of inactivity",
+                      "waiting":"Waiting for the first FTP connection (up to 120 seconds)",
+                      "ready":"Checking that no FTP connection can race the handoff"}
+            idle_report(session,phase,messages[phase],remaining,clients=snapshot["clients"])
+            if phase=="ready":
+                if idle_handoff(session,snapshot): return
+                # A connection or operation raced the final check. Require
+                # another full quiet interval before retrying.
+                tracker.last_activity=time.monotonic()
+                tracker.seen=True
+        except Exception as exc:
+            idle_report(session,"suspended",f"Automatic return suspended: {exc}")
+            if not matching_session(session) or not DIRECT_MOUNT.is_mount():
+                return
+            # Never infer silence from a missing counter, TCP table or service.
+            tracker.last_activity=time.monotonic()
+            tracker.last_counter=None
+            tracker.seen=True
+        time.sleep(5)
+
+def start_direct_watcher(session):
+    idle_report(session,"waiting","Waiting for FTP activity",DIRECT_INITIAL_GRACE)
+    try:
+        run("systemd-run","--no-block","--collect",f"--unit=amigabridge-direct-watch-{session}",
+            "--description=AmigaBridge automatic USB return",
+            "/usr/local/sbin/amigabridge","direct-watch","--session",session,timeout=15)
+    except (OSError,subprocess.SubprocessError) as exc:
+        idle_report(session,"suspended",f"Idle monitor could not start; end Direct FTP manually: {exc}")
+        log("WARNING: Direct FTP started in manual-return mode because the watcher could not start.")
+
+
+def boot_sync():
+    # After an interrupted direct session, verify the unmounted FAT before
+    # returning to normal USB mode. Never clear the marker on check failure.
+    if direct_active(): direct_end(reconnect=False,restart_ftp=False)
+    publish()
+
+def stop_usb():
+    if direct_active(): direct_end(reconnect=False,restart_ftp=False)
+    detach()
+
 def create_image():
     size=int(SIZE.read_text().strip())*1024**3
     if IMAGE.exists(): raise RuntimeError("Refusing to overwrite an existing writable image.")
@@ -84,8 +412,55 @@ def create_image():
     run("sync")
     tmp.replace(IMAGE)
     run("sync")
+class PublishProgress:
+    """Best-effort, throttled progress telemetry in RAM; never a sync dependency."""
+    def __init__(self):
+        self.data={"pid":os.getpid(),"started":time.time(),"phase":"starting",
+                   "total_files":0,"total_bytes":0,"done_files":0,"bytes_processed":0,
+                   "copied_files":0,"skipped_files":0,"archived_files":0,
+                   "current_file":"","current_file_size":0,"current_file_bytes":0,
+                   "message":"Preparing sync"}
+        self.last=0
+        self.warned=False
+        self.base=0
+    def emit(self,force=False,**fields):
+        self.data.update(fields)
+        now=time.monotonic()
+        if not force and now-self.last<1.5: return
+        self.last=now
+        self.data["updated"]=time.time()
+        temp=None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w",dir=PROGRESS.parent,prefix=".amigabridge-transfer-",delete=False) as out:
+                temp=pathlib.Path(out.name)
+                json.dump(self.data,out,ensure_ascii=True)
+            os.replace(temp,PROGRESS)
+        except OSError as exc:
+            if not self.warned:
+                log(f"Transfer status unavailable: {exc}")
+                self.warned=True
+        finally:
+            if temp is not None:
+                try: temp.unlink(missing_ok=True)
+                except OSError: pass
+    def phase(self,phase,message,**fields):
+        self.emit(True,phase=phase,message=message,**fields)
+    def begin_file(self,relative,size):
+        self.base=self.data["bytes_processed"]
+        self.emit(self.data["done_files"]==0,current_file=str(relative),
+                  current_file_size=size,current_file_bytes=0)
+    def advance(self,n):
+        n=min(n,self.data["current_file_size"])
+        self.emit(current_file_bytes=n,bytes_processed=self.base+n)
+    def finish_file(self,copied):
+        key="copied_files" if copied else "skipped_files"
+        size=self.data["current_file_size"]
+        self.emit(done_files=self.data["done_files"]+1,bytes_processed=self.base+size,
+                  current_file_bytes=size,**{key:self.data[key]+1})
+
 def preflight():
     total=0
+    count=0
     for root,dirs,files in os.walk(STAGE,followlinks=False):
         seen=set()
         for name in dirs+files:
@@ -100,12 +475,14 @@ def preflight():
                 n=p.stat().st_size
                 if n>=2**32: raise RuntimeError(f"File too large for FAT32: {p.relative_to(STAGE)}")
                 total+=n
+                count+=1
             elif not p.is_dir():
                 raise RuntimeError(f"Not a regular file: {p.relative_to(STAGE)}")
     if total > int(SIZE.read_text())*1024**3 - 256*1024**2:
         raise RuntimeError("Queue exceeds virtual USB capacity.")
     if shutil.disk_usage(DATA).free < total + 256*1024**2:
         raise RuntimeError("Not enough free SD space for queued files.")
+    return count,total
 def digest(p):
     h=hashlib.sha256()
     with p.open("rb") as f:
@@ -123,21 +500,26 @@ def target_for(src,dest):
         candidate=dest.with_name(name)
         if not candidate.exists() or same(src,candidate): return candidate
     raise RuntimeError("Too many conflicting filenames.")
-def copy_one(src,dst):
+def copy_one(src,dst,on_progress=None):
     dst.parent.mkdir(parents=True,exist_ok=True)
     final=target_for(src,dst)
     if final.exists():
         log(f"Already present: {final.relative_to(MOUNT)}")
-        return
+        return False
     if shutil.disk_usage(MOUNT).free < src.stat().st_size+64*1024**2:
         raise RuntimeError("Virtual USB is full; free space on THEA1200 and retry.")
     fd,tmp=tempfile.mkstemp(prefix=".ab-transfer-",dir=final.parent)
     try:
         with os.fdopen(fd,"wb") as out, src.open("rb") as inp:
-            shutil.copyfileobj(inp,out,1024*1024)
+            copied=0
+            for chunk in iter(lambda: inp.read(1024*1024),b""):
+                out.write(chunk)
+                copied+=len(chunk)
+                if on_progress is not None: on_progress(copied)
             out.flush(); os.fsync(out.fileno())
         os.replace(tmp,final)
         log(f"Copied: {final.relative_to(MOUNT)}")
+        return True
     finally:
         pathlib.Path(tmp).unlink(missing_ok=True)
 def archive(src):
@@ -169,14 +551,21 @@ def restore_writers(paused):
         except subprocess.CalledProcessError:
             log(f"WARNING: Could not queue restart of {unit}; check systemctl status.")
 def publish():
+    if direct_active():
+        raise RuntimeError("Direct FTP owns the USB image; exit Direct FTP mode before publishing.")
     # USB host must be safely ejected first, except at boot when not exposed.
     paused=[]
+    progress=PublishProgress()
+    progress.phase("preparing","Pausing network writers and checking the queue")
     try:
         pause_writers(paused)
         log("Checking incoming transfer queue...")
-        preflight()
+        count,total=preflight()
+        progress.phase("checking","Preparing the writable USB image",total_files=count,total_bytes=total)
         detach()
-        if not IMAGE.exists(): create_image()
+        if not IMAGE.exists():
+            progress.phase("creating","Creating the virtual FAT32 image")
+            create_image()
         dev=loop()
         MOUNT.mkdir(exist_ok=True)
         completed=[]
@@ -184,9 +573,11 @@ def publish():
             DIRTY.touch()
             run("sync")
             # NEVER reformat an existing drive: it may contain THEA1200 saves.
+            progress.phase("checking","Checking FAT32 filesystem (read-only)")
             log("Checking virtual FAT32 drive (read-only)...")
             if subprocess.run(["fsck.vfat","-n",dev]).returncode != 0:
                 raise RuntimeError("FAT32 check failed. USB stays disconnected; preserve the image and repair only after backup.")
+            progress.phase("copying","Copying the incoming queue to USB")
             log("Publishing queued files...")
             run("mount","-t","vfat","-o","utf8,umask=077",dev,MOUNT)
             try:
@@ -195,8 +586,12 @@ def publish():
                         (MOUNT/(pathlib.Path(root)/directory).relative_to(STAGE)).mkdir(parents=True,exist_ok=True)
                     for name in sorted(files):
                         src=pathlib.Path(root)/name
-                        copy_one(src,MOUNT/src.relative_to(STAGE))
+                        relative=src.relative_to(STAGE)
+                        progress.begin_file(relative,src.stat().st_size)
+                        copied=copy_one(src,MOUNT/relative,progress.advance)
+                        progress.finish_file(copied)
                         completed.append(src)
+                progress.phase("verifying","Flushing USB data and checking the filesystem",current_file="")
                 run("sync")
             finally:
                 run("umount",MOUNT)
@@ -204,38 +599,61 @@ def publish():
         finally:
             run("losetup","-d",dev)
         # Only dequeue after the FAT filesystem is successfully unmounted and checked.
-        for src in completed: archive(src)
+        progress.phase("archiving","Moving verified files to the sent share")
+        for src in completed:
+            archive(src)
+            progress.emit(archived_files=progress.data["archived_files"]+1)
         for root,dirs,files in os.walk(STAGE,topdown=False):
             if pathlib.Path(root)!=STAGE:
                 try: pathlib.Path(root).rmdir()
                 except OSError: pass
         DIRTY.unlink(missing_ok=True)
         run("sync")
+        progress.phase("reconnecting","Reconnecting the writable USB drive")
         attach()
+        progress.phase("complete",f"Sync complete: {len(completed)} queued files processed and archived")
         log(f"Sync complete: {len(completed)} queued files processed.")
+    except Exception as exc:
+        progress.phase("failed",str(exc))
+        raise
     finally:
         restore_writers(paused)
 def status():
     connected=(G/"UDC").exists() and bool((G/"UDC").read_text().strip())
     print("USB: "+("connected (writable)" if connected else "disconnected"))
-    print("Image: "+("incomplete; publish required" if DIRTY.exists() else "ready" if IMAGE.exists() else "not created"))
+    print("Mode: "+("Direct FTP" if DIRECT_MOUNT.is_mount() else "Direct FTP recovery required" if DIRECT.exists() else "USB / queued transfers"))
+    print("Image: "+("mounted for Direct FTP" if DIRECT_MOUNT.is_mount() else "Direct FTP recovery required" if DIRECT.exists() else "incomplete; publish required" if DIRTY.exists() else "ready" if IMAGE.exists() else "not created"))
     if SIZE.exists(): print("Virtual capacity: "+SIZE.read_text().strip()+" GiB")
     print("Queued files: "+str(sum(len(files) for _,_,files in os.walk(STAGE))))
     print("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["publish","connect","disconnect","status","shutdown"])
-    arg=parser.parse_args().command
+    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-watch"])
+    parser.add_argument("--session",default="")
+    args=parser.parse_args()
+    arg=args.command
     if os.geteuid()!=0: sys.exit("Run using sudo.")
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
     if arg=="status": status(); return
-    with open("/run/lock/amigabridge.lock","w") as lock:
+    if arg=="direct-watch":
+        if not re.fullmatch(r"[a-f0-9]{16}",args.session): sys.exit("Invalid Direct FTP session.")
+        direct_watch(args.session)
+        return
+    with CONTROLLER_LOCK.open("a") as lock:
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: sys.exit("Another operation is running.")
         if arg=="publish": publish()
+        elif arg=="boot-sync": boot_sync()
         elif arg=="connect": attach()
-        elif arg=="disconnect": detach(); log("USB disconnected.")
-        elif arg=="shutdown": detach(); run("sync"); run("systemctl","poweroff","--no-block")
+        elif arg=="direct-start": direct_start()
+        elif arg=="direct-start-manual": direct_start(auto_return=False)
+        elif arg=="direct-end": direct_end()
+        elif arg=="disconnect":
+            if direct_active(): raise RuntimeError("Exit Direct FTP mode instead.")
+            detach()
+            log("USB disconnected.")
+        elif arg=="stop": stop_usb()
+        elif arg=="shutdown": stop_usb(); run("sync"); run("systemctl","poweroff","--no-block")
 if __name__=="__main__":
     try: main()
     except Exception as e: print("ERROR:",e,file=sys.stderr); sys.exit(1)

@@ -1,0 +1,64 @@
+name: Build and publish AmigaBridge v1.2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-v1.2.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amigabridge-release-v1.2
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the merged source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check for an existing version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v1.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release v1.2 already exists; refusing to overwrite a published version."
+            exit 1
+          fi
+          existing="$(git ls-remote --tags origin refs/tags/v1.2 refs/tags/v1.2^{} )"
+          if [[ -n "$existing" ]]; then
+            echo "::error::Tag v1.2 already exists; refusing to move a version tag."
+            exit 1
+          fi
+      - name: Install image build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl xz-utils e2fsprogs mtools python3
+      - name: Validate application
+        run: |
+          python3 -m unittest discover -s tests -v
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Build and verify the image
+        run: |
+          bash scripts/build-image.sh
+          cd dist
+          sha256sum -c AmigaBridge_v1.2.img.xz.sha256
+          xz -t AmigaBridge_v1.2.img.xz
+      - name: Publish the verified image and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.2 \
+            dist/AmigaBridge_v1.2.img.xz \
+            dist/AmigaBridge_v1.2.img.xz.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "AmigaBridge v1.2" --notes-file RELEASE_NOTES_v1.2.md --latest

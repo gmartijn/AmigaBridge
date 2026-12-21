@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Loopback dashboard behind the authenticated LAN gateway or SSH tunnel."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import base64, html, json, secrets, subprocess, threading, urllib.parse
+import base64, html, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
 from pathlib import Path
 TOKEN=secrets.token_urlsafe(32)
 CMD="/usr/local/sbin/amigabridge"
@@ -12,6 +12,263 @@ UPDATE_ACTIONS = {
     "enable-update": ["systemctl", "enable", "--now", "amigabridge-update.timer"],
     "disable-update": ["systemctl", "disable", "--now", "amigabridge-update.timer"],
 }
+STAGE=Path("/srv/amigabridge/incoming")
+DATA=Path("/var/lib/amigabridge")
+PROGRESS=Path("/run/amigabridge-transfer.json")
+PROC=Path("/proc")
+GADGET=Path("/sys/kernel/config/usb_gadget/amigabridge")
+DIRECT=DATA/"direct-ftp"
+IDLE_STATUS=Path("/run/amigabridge-direct-idle.json")
+DIRECT_MOUNT=Path("/srv/amigabridge-direct/usb")
+FTP_USERS=Path("/etc/amigabridge/ftp-users")
+MAX_SCAN=4000
+MAX_ROWS=50
+ACTIVE_PHASES={"preparing","checking","creating","copying","verifying","archiving","reconnecting"}
+
+def safe(value):
+    return html.escape(str(value).encode("utf-8","replace").decode("utf-8"))
+
+def size_text(n):
+    n=max(0,int(n or 0))
+    for unit in ("B","KiB","MiB","GiB","TiB"):
+        if n<1024 or unit=="TiB":
+            return f"{n:.1f} {unit}" if unit!="B" else f"{n:.0f} B"
+        n/=1024
+
+def open_writers(stage=STAGE,proc_root=PROC):
+    """Observe writable file handles without reading their content or credentials."""
+    result={}
+    labels={"vsftpd":"FTP","smbd":"SMB","sftp-server":"SFTP","internal-sftp":"SFTP"}
+    try:
+        pids=proc_root.iterdir()
+        for pid in pids:
+            if not pid.name.isdecimal(): continue
+            try:
+                label=labels.get((pid/"comm").read_text().strip())
+                if not label: continue
+                for fd in (pid/"fd").iterdir():
+                    try:
+                        path=Path(os.readlink(fd))
+                        if not path.is_absolute(): continue
+                        relative=str(path.relative_to(stage))
+                        info=(pid/"fdinfo"/fd.name).read_text()
+                        flag_line=next(line for line in info.splitlines() if line.startswith("flags:"))
+                        flags=int(flag_line.split()[1],8)
+                        if (flags & os.O_ACCMODE) in (os.O_WRONLY,os.O_RDWR):
+                            result[relative]=label
+                    except (OSError,ValueError,StopIteration,IndexError):
+                        continue
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return result
+
+def queue_snapshot(stage=STAGE,proc_root=PROC,max_scan=MAX_SCAN,max_rows=MAX_ROWS):
+    observed=open_writers(stage,proc_root)
+    entries=[]
+    total=0
+    visited=0
+    truncated=False
+    for root,dirs,files in os.walk(stage,followlinks=False):
+        visited+=1
+        if visited>max_scan:
+            truncated=True
+            break
+        for name in files:
+            visited+=1
+            if visited>max_scan:
+                truncated=True
+                break
+            path=Path(root)/name
+            try:
+                st=path.lstat()
+                if not stat.S_ISREG(st.st_mode): continue
+                relative=str(path.relative_to(stage))
+            except (OSError,ValueError):
+                continue
+            total+=st.st_size
+            entries.append({"name":relative,"size":st.st_size,"modified":st.st_mtime,
+                            "writer":observed.get(relative,"")})
+        if truncated: break
+    entries.sort(key=lambda x:(bool(x["writer"]),x["modified"]),reverse=True)
+    return {"count":len(entries),"bytes":total,"open":sum(bool(x["writer"]) for x in entries),
+            "rows":entries[:max_rows],"truncated":truncated}
+
+def progress_state(path=PROGRESS):
+    try:
+        state=json.loads(path.read_text())
+        if not isinstance(state,dict) or not isinstance(state.get("phase"),str): return {}
+    except (OSError,ValueError):
+        return {}
+    for key in ("total_files","total_bytes","done_files","bytes_processed","copied_files","skipped_files","archived_files","current_file_size","current_file_bytes","updated"):
+        try: state[key]=max(0,int(state.get(key,0)))
+        except (ValueError,TypeError,OverflowError): state[key]=0
+    state["updated"]=min(state["updated"],int(time.time())+60)
+    if state.get("phase") in ACTIVE_PHASES:
+        try:
+            pid=int(state.get("pid",0))
+            if pid<=0: raise ValueError("Invalid PID")
+            os.kill(pid,0)
+        except (OSError,ValueError,TypeError):
+            state["phase"]="interrupted"
+            state["message"]="The sync process is no longer running; check the boot journal and image status."
+    return state
+
+def direct_status():
+    mounted=DIRECT_MOUNT.is_mount()
+    if not DIRECT.exists() and not mounted: return "queue"
+    return "direct" if DIRECT.exists() and mounted else "recovery"
+
+def idle_state():
+    try:
+        record=json.loads(IDLE_STATUS.read_text())
+        if not isinstance(record,dict): return {}
+    except (OSError,ValueError): return {}
+    try:
+        marker=json.loads(DIRECT.read_text())
+        if not isinstance(marker,dict) or marker.get("session")!=record.get("session"): return {}
+    except (OSError,ValueError):
+        return record if record.get("phase")=="returned" and not DIRECT.exists() else {}
+    if marker.get("auto_return") is not True:
+        return {"phase":"manual","message":"Automatic return disabled for this Direct FTP session."}
+    try:
+        if record.get("phase")=="returning":
+            pid=int(record.get("pid",0))
+            if pid<=0: raise ValueError("Invalid watcher PID")
+            os.kill(pid,0)
+        if time.time()-float(record.get("updated",0))>25 and record.get("phase")!="returning":
+            return {"phase":"suspended","message":"Idle monitor is not responding. End Direct FTP manually."}
+    except (OSError,ValueError,TypeError):
+        return {"phase":"suspended","message":"Idle monitor is not responding. End Direct FTP manually."}
+    return record
+
+def idle_panel(state):
+    phase=state.get("phase")
+    if phase=="manual": return '<p class="note">'+safe(state.get("message",""))+'</p>'
+    if not phase: return '<p class="note">Idle monitor has not reported yet. You can always end Direct FTP manually.</p>'
+    tone="failure" if phase=="suspended" else "success" if phase=="returned" else "running"
+    text=f'<p class="{tone}"><strong>Auto return:</strong> {safe(state.get("message",""))}'
+    if phase in ("waiting","countdown"):
+        try: remaining=max(0,min(120,int(state.get("remaining",0))))
+        except (ValueError,TypeError): remaining=0
+        text+=f' · <strong>{remaining}s</strong>'
+    return text+'</p>'
+
+def direct_panel(mode,idle=None):
+    idle=idle or {}
+    if mode=="queue":
+        return '<p class="note">FTP uploads go into the incoming queue in USB mode.</p>'+(idle_panel(idle) if idle.get("phase")=="returned" else "")
+    if mode=="recovery":
+        return (idle_panel(idle) if idle.get("phase")=="returning" else '<p class="failure"><strong>Direct FTP recovery required.</strong> USB stays disconnected until the disk is checked and Direct FTP is safely ended.</p>'+idle_panel(idle))
+    rows=""
+    for name,writer in open_writers(DIRECT_MOUNT).items():
+        try:
+            st=(DIRECT_MOUNT/name).lstat()
+            if not stat.S_ISREG(st.st_mode): continue
+        except OSError:
+            continue
+        rows+=f'<tr><td class="file-name">{safe(name)}</td><td>{size_text(st.st_size)}</td><td>Open for writing ({safe(writer)})</td></tr>'
+    table=f'<div class="table-wrap"><table><thead><tr><th>Direct file</th><th>Size</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>' if rows else '<p class="note">No direct uploads currently observed.</p>'
+    return '<p class="running"><strong>Direct FTP active:</strong> USB is disconnected. Upload to /usb in your FTP client; changes go straight to the FAT32 drive.</p>'+idle_panel(idle)+table
+
+def usb_status(queue,mode="queue"):
+    try:
+        connected=bool((GADGET/"UDC").read_text().strip())
+    except OSError:
+        connected=False
+    image=("mounted for Direct FTP" if mode=="direct" else "Direct FTP recovery required" if mode=="recovery" else "incomplete; publish required" if (DATA/"publish-incomplete").exists()
+           else "ready" if (DATA/"amiga.img").exists() else "not created")
+    lines=["USB: "+("connected (writable)" if connected else "disconnected"),"Image: "+image,"Mode: "+{"queue":"USB / queued transfers","direct":"Direct FTP","recovery":"Direct FTP recovery required"}[mode]]
+    try:
+        lines.append("Virtual capacity: "+(DATA/"size-gib").read_text().strip()+" GiB")
+    except OSError: pass
+    lines.append("Queued files: "+("at least " if queue["truncated"] else "")+str(queue["count"]))
+    try: lines.append("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
+    except OSError: pass
+    return "\n".join(lines)
+
+def transfer_panel(queue,state):
+    phase=state.get("phase","")
+    phases={"preparing":"Preparing","checking":"Checking FAT32 / queue","creating":"Creating image",
+            "copying":"Copying to USB","verifying":"Verifying filesystem","archiving":"Archiving files",
+            "reconnecting":"Reconnecting USB","complete":"Completed","failed":"Failed","interrupted":"Interrupted"}
+    count=state.get("total_files",0)
+    done=state.get("done_files",0)
+    total=state.get("total_bytes",0)
+    processed=state.get("bytes_processed",0)
+    if phase in phases:
+        kind="failure" if phase in ("failed","interrupted") else "success" if phase=="complete" else "running"
+        sync=f'<p class="transfer-state {kind}"><strong>{phases[phase]}</strong> — {safe(state.get("message",""))}</p>'
+        if total or count:
+            percent=max(0,min(100,round((processed/total if total else done/count)*100)))
+            sync+=f'<progress aria-label="USB synchronization" max="100" value="{percent}"></progress><p class="note">{percent}% of queue processed • {size_text(processed)} / {size_text(total)} • {done}/{count} files</p>'
+        elif phase in ACTIVE_PHASES:
+            sync+='<progress aria-label="Synchronization in progress"></progress>'
+        current=state.get("current_file","")
+        if current:
+            sync+=f'<p class="file-current">{safe(current)}<br><span class="note">{size_text(state.get("current_file_bytes",0))} / {size_text(state.get("current_file_size",0))}</span></p>'
+        if phase in ("archiving","reconnecting","complete","failed","interrupted"):
+            sync+=f'<p class="note">Copied: {state.get("copied_files",0)} • Already present: {state.get("skipped_files",0)} • Archived: {state.get("archived_files",0)}</p>'
+        if state.get("updated"):
+            sync+=f'<p class="note">Last sync update: {time.strftime("%H:%M:%S UTC",time.gmtime(state["updated"]))}</p>'
+    else:
+        sync='<p>No synchronization recorded since boot.</p>'
+    prefix="At least " if queue["truncated"] else ""
+    rows=""
+    for item in queue["rows"]:
+        writer=item["writer"]
+        label=f"Open for writing ({safe(writer)})" if writer else "Queued"
+        rows+=f'<tr><td class="file-name">{safe(item["name"])}</td><td class="file-size">{size_text(item["size"])}</td><td><span class="{"receiving" if writer else "waiting"}">{label}</span></td></tr>'
+    if rows:
+        table=f'<div class="table-wrap"><table><thead><tr><th>Incoming file</th><th>Size</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>'
+        if queue["count"]>len(queue["rows"]) or queue["truncated"]:
+            table+=f'<p class="note">Showing {len(queue["rows"])} most recent/open files from a bounded scan.</p>'
+    else:
+        table='<p class="note">The incoming queue is empty.</p>'
+    return f'<h3>Incoming queue</h3><p>{prefix}{queue["count"]} files · {prefix.lower()}{size_text(queue["bytes"])} · {queue["open"]} observed open for writing</p>{table}<p class="note">Upload sizes update while files arrive. FTP/SMB do not reliably provide a total upload size here; an unopened file is not proof that its upload finished.</p><h3>USB synchronization</h3>{sync}'
+
+def live_snapshot():
+    queue=queue_snapshot()
+    state=progress_state()
+    mode=direct_status()
+    idle=idle_state()
+    busy=lock.locked() or state.get("phase") in ACTIVE_PHASES or (mode!="queue" and idle.get("phase")=="returning")
+    return {"html":direct_panel(mode,idle)+transfer_panel(queue,state),"busy":busy,"usb":usb_status(queue,mode),
+            "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file()}
+
+POLL_SCRIPT="""<script nonce="{nonce}">
+(function() {{
+  const panel=document.getElementById('transfer-content');
+  const note=document.getElementById('transfer-refresh');
+  async function poll() {{
+    if (!document.hidden) {{
+      try {{
+        const response=await fetch('/?view=transfers',{{cache:'no-store',credentials:'same-origin'}});
+        if (!response.ok) throw new Error('HTTP '+response.status);
+        const snapshot=await response.json();
+        panel.innerHTML=snapshot.html;
+        document.getElementById('usb-status').textContent=snapshot.usb;
+        document.getElementById('activity-state').textContent=snapshot.busy?'Operation running':'Idle';
+        document.getElementById('activity-log').textContent=snapshot.activity;
+        document.querySelectorAll('button[data-operation]').forEach(button=>{{
+          const mode=button.dataset.mode;
+          const matches=!mode || (mode==='direct' ? snapshot.mode!=='queue' : snapshot.mode==='queue');
+          button.hidden=!matches;
+          button.disabled=snapshot.busy || !matches || (button.value.startsWith('direct-start') && !snapshot.ftp_configured);
+        }});
+        note.textContent='Updated automatically every 5 seconds';
+      }} catch (error) {{
+        note.textContent='Live refresh unavailable; retrying…';
+      }}
+    }}
+    setTimeout(poll,5000);
+  }}
+  setTimeout(poll,5000);
+}})();
+</script>"""
+
+
 def branding():
     # A custom local PNG may be supplied by the administrator. No third-party
     # trademark artwork is distributed; the fallback is our own wordmark.
@@ -38,7 +295,7 @@ def update_panel(busy):
     disabled="disabled" if busy else ""
     toggle="disable-update" if enabled else "enable-update"
     label="Disable automatic updates" if enabled else "Enable automatic updates"
-    return f"""<section><h2>Software updates</h2><p>Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre>{message}</pre><form method="post"><input type="hidden" name="token" value="{TOKEN}"><button name="action" value="update" {disabled}>Check &amp; install now</button><button name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></section>"""
+    return f"""<section><h2>Software updates</h2><p>Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre>{message}</pre><form method="post"><input type="hidden" name="token" value="{TOKEN}"><button data-operation name="action" value="update" {disabled}>Check &amp; install now</button><button data-operation name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></section>"""
 
 def worker(command):
     global recent
@@ -50,27 +307,40 @@ def worker(command):
 class Handler(BaseHTTPRequestHandler):
     def valid_host(self):
         return self.headers.get("Host") in ("localhost:8080","127.0.0.1:8080")
-    def page(self, code, body):
+    def page(self, code, body, nonce=None, content_type="text/html; charset=utf-8"):
         self.send_response(code)
-        self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Type",content_type)
         self.send_header("Cache-Control","no-store")
-        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'")
+        csp="default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        if nonce: csp+=f"; script-src 'nonce-{nonce}'; connect-src 'self'"
+        self.send_header("Content-Security-Policy",csp)
         self.send_header("X-Content-Type-Options","nosniff")
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body.encode("utf-8","replace"))
     def do_GET(self):
-        if not self.valid_host() or self.path!="/": self.send_error(404); return
-        s=subprocess.run([CMD,"status"],capture_output=True,text=True)
-        busy=lock.locked()
+        if not self.valid_host() or self.path not in ("/","/?view=transfers"): self.send_error(404); return
+        snapshot=live_snapshot()
+        if self.path=="/?view=transfers":
+            self.page(200,json.dumps(snapshot),content_type="application/json; charset=utf-8")
+            return
+        nonce=secrets.token_urlsafe(24)
+        busy=snapshot["busy"]
         forms=""
-        for action,label in [("publish","Sync queue & reconnect"),("disconnect","Disconnect USB"),("connect","Connect USB"),("shutdown","Shut down Pi")]:
-            forms+=f'<button name="action" value="{action}" {"disabled" if busy else ""}>{label}</button>'
+        actions=[("publish","Sync queue & reconnect","queue"),("disconnect","Disconnect USB","queue"),
+                 ("connect","Connect USB","queue"),("direct-start","Direct FTP (auto return)","queue"),
+                 ("direct-start-manual","Direct FTP (manual return)","queue"),
+                 ("direct-end","End Direct FTP & reconnect USB","direct"),("shutdown","Shut down Pi","")]
+        for action,label,mode in actions:
+            matches=not mode or (snapshot["mode"]!="queue" if mode=="direct" else snapshot["mode"]=="queue")
+            disabled=busy or not matches or (action.startswith("direct-start") and not snapshot["ftp_configured"])
+            forms+=f'<button data-operation data-mode="{mode}" name="action" value="{action}" {"hidden" if not matches else ""} {"disabled" if disabled else ""}>{label}</button>' 
         ftp=subprocess.run(["systemctl","is-active","--quiet","amigabridge-ftp.service"],capture_output=True).returncode==0
         self.page(200,f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AmigaBridge</title>
-<style>body{{background:#121c29;color:#e5edf5;font:16px system-ui;margin:0}}main{{max-width:680px;margin:40px auto;padding:24px}}section{{background:#203044;padding:20px;border-radius:12px;margin:18px 0}}h1{{font-size:32px;margin:0}}p{{line-height:1.55}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:#b5d7e9}}button{{background:#b4d7b6;color:#10271a;border:0;border-radius:8px;padding:12px 16px;margin:6px;cursor:pointer;font-weight:600}}button:disabled{{opacity:.4}}a{{color:#a7d5ff}}label{{display:block;margin:10px 0}}.brand-logo{{display:block;max-width:230px;max-height:92px;margin-bottom:16px}}.wordmark{{font:bold italic 52px/1 system-ui,sans-serif;letter-spacing:-4px;color:#f5e9d1;display:flex;align-items:center;gap:14px}}.brand-bars{{width:12px;height:40px;display:inline-block;background:linear-gradient(to bottom,#ed845c 0 33%,#f2c76f 33% 66%,#79bdc7 66%);transform:skew(-12deg)}}.note{{font-size:14px;color:#b5d7e9}}code{{overflow-wrap:anywhere}}</style>
-<main>{branding()}<h1>AmigaBridge</h1><p>THEA1200 • Writable wireless USB storage</p><section><pre>{html.escape(s.stdout)}</pre><p>SMB: <b>\\\\amigabridge\\incoming</b></p><p>FTP: {'Enabled • port 21 • user amigaftp (unencrypted)' if ftp else 'Disabled • optional legacy transfer'}</p></section>
-<section><h2>USB management</h2><p>Complete all SMB and FTP file copies and safely eject the virtual drive in THEA1200 before publishing, disconnecting or shutting down. Sync copies queued files onto the writable USB without overwriting existing files. Transferred files move to the sent share.</p><form method="post"><input type="hidden" name="token" value="{TOKEN}"><label><input type="checkbox" name="confirmed" value="yes" required> Transfers finished and drive safely ejected (or not connected).</label>{forms}</form></section>
-{update_panel(busy)}<section><h2>Activity</h2><p>{'Operation running; refresh for updates.' if busy else 'Idle'}</p><pre>{html.escape(recent)}</pre><a href="/">Refresh</a></section></main></html>""")
+<style>body{{background:#121c29;color:#e5edf5;font:16px system-ui;margin:0}}main{{max-width:680px;margin:40px auto;padding:24px}}section{{background:#203044;padding:20px;border-radius:12px;margin:18px 0}}h1{{font-size:32px;margin:0}}p{{line-height:1.55}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:#b5d7e9}}button{{background:#b4d7b6;color:#10271a;border:0;border-radius:8px;padding:12px 16px;margin:6px;cursor:pointer;font-weight:600}}button:disabled{{opacity:.4}}button[hidden]{{display:none}}a{{color:#a7d5ff}}label{{display:block;margin:10px 0}}.brand-logo{{display:block;max-width:230px;max-height:92px;margin-bottom:16px}}.wordmark{{font:bold italic 52px/1 system-ui,sans-serif;letter-spacing:-4px;color:#f5e9d1;display:flex;align-items:center;gap:14px}}.brand-bars{{width:12px;height:40px;display:inline-block;background:linear-gradient(to bottom,#ed845c 0 33%,#f2c76f 33% 66%,#79bdc7 66%);transform:skew(-12deg)}}.note{{font-size:14px;color:#b5d7e9}}code{{overflow-wrap:anywhere}}table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{text-align:left;padding:10px 6px;border-bottom:1px solid #394d63;vertical-align:top}}th{{color:#b5d7e9}}.file-name{{overflow-wrap:anywhere;word-break:break-word;max-width:320px}}.file-size{{white-space:nowrap}}.table-wrap{{overflow-x:auto;max-height:420px;overflow-y:auto}}.transfer-state,.file-current{{overflow-wrap:anywhere}}.receiving,.running{{color:#f2c76f}}.waiting{{color:#b5d7e9}}.success{{color:#b4d7b6}}.failure{{color:#ffaaa3}}progress{{width:100%;height:18px;accent-color:#b4d7b6}}h3{{margin:22px 0 8px}}</style>
+<main>{branding()}<h1>AmigaBridge</h1><p>THEA1200 • Writable wireless USB storage</p><section><pre id="usb-status">{safe(snapshot["usb"])}</pre><p>SMB: <b>\\\\amigabridge\\incoming</b></p><p>FTP: {'Enabled • port 21 • user amigaftp (unencrypted)' if ftp else 'Disabled • optional legacy transfer'}</p></section>
+<section><h2>Transfers</h2><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></section>
+<section><h2>USB management</h2><p>Complete all SMB and FTP file copies and safely eject the virtual drive in THEA1200 before publishing, switching modes, disconnecting or shutting down. Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Choose auto return to reconnect after 60 seconds with no FTP traffic or clients, or manual return for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p><form method="post"><input type="hidden" name="token" value="{TOKEN}"><label><input type="checkbox" name="confirmed" value="yes" required> Transfers finished and drive safely ejected (or not connected).</label>{forms}</form></section>
+{update_panel(busy)}<section><h2>Activity</h2><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><pre id="activity-log">{safe(recent)}</pre><a href="/">Refresh</a></section></main>{POLL_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
     def do_POST(self):
         global recent
         if not self.valid_host() or self.path!="/": self.send_error(403); return
@@ -81,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(f.get("token",[""])[0],TOKEN):
             self.send_error(403); return
         action=f.get("action",[""])[0]
-        if action not in ("publish","connect","disconnect","shutdown") and action not in UPDATE_ACTIONS: self.send_error(400); return
+        if action not in ("publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS: self.send_error(400); return
         if action not in UPDATE_ACTIONS and f.get("confirmed")!=["yes"]: self.send_error(403); return
         if not lock.acquire(False): self.send_error(409,"Operation running"); return
         recent="Starting "+action

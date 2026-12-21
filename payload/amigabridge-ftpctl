@@ -10,6 +10,9 @@ import sys
 RUNTIME = Path("/run/amigabridge-ftp")
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 TABLE = "amigabridge_ftp"
+DIRECT = Path("/var/lib/amigabridge/direct-ftp")
+DIRECT_ROOT = Path("/srv/amigabridge-direct")
+QUEUE_ROOT = Path("/srv/amigabridge")
 
 
 def wifi_address(info):
@@ -25,7 +28,7 @@ def wifi_address(info):
     raise RuntimeError("No private IPv4 Wi-Fi subnet; FTP is disabled")
 
 
-def config(entry):
+def config(entry,root=QUEUE_ROOT,auto_return=False):
     return f"""listen=YES
 listen_ipv6=NO
 listen_address={entry.ip}
@@ -36,7 +39,7 @@ local_enable=YES
 write_enable=YES
 chroot_local_user=YES
 allow_writeable_chroot=NO
-local_root=/srv/amigabridge
+local_root={root}
 pam_service_name=amigabridge-ftp
 userlist_enable=YES
 userlist_deny=NO
@@ -53,7 +56,7 @@ port_promiscuous=NO
 ssl_enable=NO
 max_clients=8
 max_per_ip=6
-idle_session_timeout=300
+idle_session_timeout={60 if auto_return else 300}
 data_connection_timeout=300
 delete_failed_uploads=YES
 xferlog_enable=YES
@@ -65,7 +68,7 @@ def rules(entry, exists):
     # Only our dedicated table is replaced, atomically in one nft transaction.
     return (f"delete table inet {TABLE}\n" if exists else "") + f"""add table inet {TABLE}
 add chain inet {TABLE} input {{ type filter hook input priority -5; policy accept; }}
-add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} iifname "wlan0" ip saddr {entry.network} ip daddr {entry.ip} accept
+add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} iifname "wlan0" ip saddr {entry.network} ip daddr {entry.ip} counter accept
 add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} drop
 """
 
@@ -73,16 +76,38 @@ add rule inet {TABLE} input tcp dport {{ 21, 50000-50009 }} drop
 def render():
     info = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "dev", "wlan0"]))
     entry = wifi_address(info)
-    root = Path("/srv/amigabridge")
+    root = QUEUE_ROOT
+    auto_return=False
+    if DIRECT.exists():
+        if not (DIRECT_ROOT / "usb").is_mount():
+            raise RuntimeError("Direct FTP image is not mounted; leave USB disconnected and exit Direct FTP to recover.")
+        # Defense in depth: do not serve the actual FAT image if the gadget
+        # is still attached or its backing-file attribute remains populated.
+        gadget=Path("/sys/kernel/config/usb_gadget/amigabridge")
+        for path in (gadget/"UDC",gadget/"functions/mass_storage.usb0/lun.0/file"):
+            if path.exists() and path.read_text().strip():
+                raise RuntimeError("USB gadget still owns the image; refusing Direct FTP.")
+        root=DIRECT_ROOT
+        try:
+            marker=json.loads(DIRECT.read_text())
+            auto_return=isinstance(marker,dict) and marker.get("auto_return") is True
+        except (OSError,ValueError):
+            pass
     if not root.is_dir() or root.stat().st_uid != 0 or root.stat().st_mode & 0o022:
         raise RuntimeError("FTP share root must be root-owned and not group/other writable")
     RUNTIME.mkdir(mode=0o750, exist_ok=True)
     (RUNTIME / "empty").mkdir(mode=0o555, exist_ok=True)
-    (RUNTIME / "vsftpd.conf").write_text(config(entry))
+    (RUNTIME / "vsftpd.conf").write_text(config(entry,root,auto_return))
     exists = subprocess.run(["nft", "list", "table", "inet", TABLE],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     subprocess.run(["nft", "-f", "-"], input=rules(entry, exists), text=True, check=True)
-    print(f"Legacy FTP available on {entry.ip}:21; subnet {entry.network}", flush=True)
+    if root==QUEUE_ROOT:
+        # Remove a stale transition guard only after the normal LAN firewall
+        # is re-established. Never flush anyone else's firewall tables.
+        guard="amigabridge_ftp_guard"
+        if subprocess.run(["nft","list","table","inet",guard],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:
+            subprocess.run(["nft","delete","table","inet",guard],check=True)
+    print(f"Legacy FTP available on {entry.ip}:21; subnet {entry.network}; root {root}", flush=True)
 
 
 if __name__ == "__main__":

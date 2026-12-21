@@ -65,6 +65,23 @@ sudo bash scripts/enable-lan-web.sh
 
 Choose the dashboard password when prompted. This installs the gateway and creates the device certificate; it does not reformat or modify the USB image or transfer queue. Back up important saves before any system upgrade. The script assumes a dedicated AmigaBridge appliance and refuses to replace an independently enabled Nginx service.
 
+### Live transfer status
+
+The dashboard's **Transfers** section refreshes every five seconds without
+reloading the page or clearing your confirmation checkbox. It shows incoming
+files, current sizes, observed FTP/SMB writable handles and the most recent
+files (up to 50 displayed from a bounded scan). During USB publishing it shows
+the current file, processed bytes and file count, copy/verification/archive
+phases, already-present files, and success or failure. A partially received file
+is not necessarily safe to publish just because no writable handle is currently
+observed. FTP/SMB do not reliably expose the sender's total upload size, so the
+dashboard does not invent an upload percentage. The progress bar is for
+synchronizing the completed queue onto USB.
+
+Progress is stored in RAM, not repeatedly written to the SD card, and resets
+at reboot. The page uses the existing authenticated HTTPS endpoint and a
+read-only status request; no additional network listener is opened.
+
 ## Automatic application updates
 
 New source builds enable the updater by default (`auto_update = true` in
@@ -165,6 +182,81 @@ sudo passwd -l amigaftp
 The last two commands disable FTP and lock its account. The dedicated nftables
 table can also be removed with `sudo nft delete table inet amigabridge_ftp` after
 stopping FTP; never flush the entire firewall.
+
+## Direct FTP mode (exclusive access, no queue copy)
+
+Normal FTP uploads to `/incoming` and later publishes the queue to USB with
+conflict protection. **Direct FTP** is an optional faster alternative: files
+uploaded to `/usb` are written directly to the existing FAT32 image, bypassing
+the incoming/sent queue. Do not copy to the incoming folder if you want to
+bypass synchronization.
+
+A writable USB FAT32 filesystem must never be mounted by Linux and used by
+THEA1200 at the same time. Therefore Direct FTP *logically disconnects* USB
+while the Pi owns the image. No cable needs to be unplugged.
+
+1. Enable the optional FTP service if not already configured.
+2. Finish all network transfers, safely eject USB in THEA1200, and tick the
+   confirmation checkbox on the dashboard.
+3. Select **Direct FTP (auto return)** or **Direct FTP (manual return)**. Wait until the dashboard reports Direct
+   FTP active; the Pi detaches USB, checks the FAT32 filesystem and mounts it
+   under an isolated, root-owned FTP jail.
+4. Reconnect your FTP client with the same host, port 21, user and password.
+   Open **`/usb`** and upload files directly. The dashboard shows observed
+   open FTP files and their current sizes.
+5. Finish all transfers and close the FTP client. In auto-return mode, wait
+   for the dashboard countdown; in manual mode, tick the confirmation box
+   and select **End Direct FTP & reconnect USB**. The Pi stops FTP, flushes
+   and unmounts the image, checks it, reconnects USB and restores the normal
+   incoming/sent FTP share. Reconnect your FTP client if needed.
+
+### Automatic USB return
+
+The auto-return option watches the dedicated FTP firewall traffic counter,
+FTP control/data sockets, service worker processes and open files on the
+direct mount. After **60 seconds with no incoming FTP traffic**, and only
+when no active FTP client or transfer remains, it blocks new connections
+briefly, checks for a racing client again, then safely flushes, unmounts and
+checks the FAT32 image before reconnecting the USB drive. A new transfer
+or network packet resets the timer. The GUI displays the countdown and
+whether a transfer or connected client is keeping the disk in Direct FTP mode.
+
+There is a two-minute initial grace period to open the first FTP connection.
+An idle FTP control connection can delay return: close your FTP client when
+finished (its keep-alive commands count as traffic). Idle control sessions in
+auto-return mode time out after 60 seconds; slow or stalled data transfers
+are not interrupted by the watcher. If the watcher cannot verify traffic,
+clients, or filesystem safety, it leaves USB disconnected and reports the
+problem. Automatic return can be bypassed by choosing manual-return mode
+or by explicitly ending Direct FTP once all transfers finish.
+
+**Direct FTP can overwrite and delete existing Amiga files and saves.**
+Unlike queued publishing, it does not rename conflicting files or archive
+uploads to `/sent`. Keep backups. SMB continues to use the staging queue.
+Only one side can access the writable FAT32 image at a time; the controller
+blocks publish/connect while the direct-mode ownership marker or mount exists.
+If Direct FTP is active, finish transfers and end it before removing power.
+
+Advanced/manual equivalent (run only after safely ejecting the USB drive and
+finishing transfers):
+
+```sh
+sudo amigabridge direct-start          # automatic return
+# Or: sudo amigabridge direct-start-manual
+sudo amigabridge status
+# Reconnect your FTP client and upload directly to /usb.
+# Finish all transfers and disconnect the FTP client.
+sudo amigabridge direct-end
+```
+
+On a normal shutdown the direct filesystem is unmounted and checked. If power
+was interrupted while Direct FTP was active, the persistent ownership marker
+prevents an unsafe attachment. At boot AmigaBridge checks the unmounted
+filesystem before returning to ordinary USB mode. If the check or unmount fails,
+USB stays disconnected; the dashboard reports recovery required. Do not remove
+the marker, forcibly mount the disk, or format the image. Back up the image
+before investigating any FAT32 errors. Existing installations can obtain both
+features through the application updater; no new SD image is required.
 
 ## Troubleshooting
 
@@ -301,6 +393,15 @@ its lock file.
 If the controller reports an incomplete image or FAT32 check failure, preserve the original disk image and back it up before any repair. Never mount or repair the image while the USB gadget is connected. Finish any writes, safely eject from the host, then shut down using `sudo amigabridge shutdown` before removing power. Back up files and Amiga saves before reflashing.
 
 When reporting a problem, include the Pi model, image version, SD card capacity, boot status, controller status, service logs and USB controller state. Redact Wi-Fi/admin passwords, other credentials and any sensitive network details. Do not share the populated `amigabridge.ini`.
+
+## v1.2 release
+
+The [v1.2 release](https://github.com/gmartijn/AmigaBridge/releases/tag/v1.2)
+is intended to contain `AmigaBridge_v1.2.img.xz` and its SHA-256 checksum.
+The release workflow builds from the merged source, runs the test suite,
+verifies the upstream image and inserted payload, and publishes only a
+successfully validated image. Existing configured cards can use the
+application updater instead of reflashing.
 
 ## Build an SD card image
 
