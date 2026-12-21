@@ -301,8 +301,19 @@ not protect against SD failure; copy it to another device when possible.
 Allow several minutes (potentially much longer on a Pi Zero W). Keep power
 connected and ensure sufficient free SD space. If the backup fails, no
 repair is attempted. If there is insufficient space, arrange an offline
-backup to external storage and manual recovery instead. Automatic return
-continues to use read-only verification and never runs repair automatically.
+backup to external storage and manual recovery instead. If you already have a backup of the image, or accept the risk of losing
+damaged files, you can explicitly skip the new backup to save time:
+
+```sh
+sudo amigabridge direct-repair --skip-backup
+```
+
+This opt-in shortcut does not create a new repair copy. The same offline
+ownership checks, FAT32 repair, fresh read-only verification and USB
+interlock still apply. The normal command continues to back up first.
+Never interrupt an active filesystem repair or force USB online.
+Automatic return continues to use read-only verification and never runs
+repair automatically.
 
 ## Troubleshooting
 
