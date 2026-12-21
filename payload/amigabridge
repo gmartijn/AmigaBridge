@@ -11,6 +11,8 @@ SIZE = DATA / "size-gib"
 MOUNT = pathlib.Path("/run/amigabridge-mount")
 G = pathlib.Path("/sys/kernel/config/usb_gadget/amigabridge")
 LUN = G / "functions/mass_storage.usb0/lun.0"
+UDC_DIR = pathlib.Path("/sys/class/udc")
+WRITERS = ("smbd.service", "amigabridge-ftp.service")
 def run(*args, **kw):
     return subprocess.run([str(x) for x in args], check=True, **kw)
 def write(path, value):
@@ -57,8 +59,9 @@ def attach():
     if not link.is_symlink():
         link.symlink_to(G/"functions/mass_storage.usb0")
     u=[]
-    for _ in range(20):
-        u=sorted(pathlib.Path("/sys/class/udc").iterdir())
+    log("Waiting for the USB device controller...")
+    for _ in range(60):
+        u=sorted(UDC_DIR.iterdir()) if UDC_DIR.is_dir() else []
         if u: break
         time.sleep(1)
     if not u:
@@ -147,15 +150,30 @@ def archive(src):
     final=target_for(src,dest)
     if final.exists(): src.unlink()
     else: src.replace(final)
+def pause_writers(paused):
+    # During normal boot systemd orders both writers after this service. A
+    # pending start job is inactive and must not be stopped/restarted here.
+    for unit in WRITERS:
+        state=subprocess.run(["systemctl","is-active",unit],capture_output=True,text=True).stdout.strip()
+        if state in ("active","activating","reloading","deactivating"):
+            # A writer already intentionally stopping must not be restarted.
+            if state!="deactivating": paused.append(unit)
+            log(f"Pausing {unit} ({state})")
+            run("systemctl","stop",unit)
+def restore_writers(paused):
+    # Never wait for a service ordered after the current boot-sync unit:
+    # that would deadlock startup. Both services start after sync completes.
+    for unit in paused:
+        try:
+            run("systemctl","start","--no-block",unit)
+        except subprocess.CalledProcessError:
+            log(f"WARNING: Could not queue restart of {unit}; check systemctl status.")
 def publish():
     # USB host must be safely ejected first, except at boot when not exposed.
-    active=subprocess.run(["systemctl","is-active","--quiet","smbd"]).returncode==0
-    ftp_state=subprocess.run(["systemctl","is-active","amigabridge-ftp.service"],capture_output=True,text=True).stdout.strip()
-    ftp_active=ftp_state in ("active","activating","reloading")
-    if active: run("systemctl","stop","smbd")
+    paused=[]
     try:
-        # Quiesce both network writers before reading or moving queued files.
-        if ftp_active: run("systemctl","stop","amigabridge-ftp.service")
+        pause_writers(paused)
+        log("Checking incoming transfer queue...")
         preflight()
         detach()
         if not IMAGE.exists(): create_image()
@@ -166,8 +184,10 @@ def publish():
             DIRTY.touch()
             run("sync")
             # NEVER reformat an existing drive: it may contain THEA1200 saves.
+            log("Checking virtual FAT32 drive (read-only)...")
             if subprocess.run(["fsck.vfat","-n",dev]).returncode != 0:
                 raise RuntimeError("FAT32 check failed. USB stays disconnected; preserve the image and repair only after backup.")
+            log("Publishing queued files...")
             run("mount","-t","vfat","-o","utf8,umask=077",dev,MOUNT)
             try:
                 for root,dirs,files in os.walk(STAGE):
@@ -194,10 +214,7 @@ def publish():
         attach()
         log(f"Sync complete: {len(completed)} queued files processed.")
     finally:
-        try:
-            if active: run("systemctl","start","smbd")
-        finally:
-            if ftp_active: run("systemctl","start","--no-block","amigabridge-ftp.service")
+        restore_writers(paused)
 def status():
     connected=(G/"UDC").exists() and bool((G/"UDC").read_text().strip())
     print("USB: "+("connected (writable)" if connected else "disconnected"))

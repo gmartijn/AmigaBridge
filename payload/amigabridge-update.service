@@ -1,7 +1,7 @@
 [Unit]
 Description=AmigaBridge application update
 Wants=network-online.target
-After=network-online.target
+After=network-online.target amigabridge-usb.service
 ConditionPathExists=/var/lib/amigabridge/setup.done
 
 [Service]

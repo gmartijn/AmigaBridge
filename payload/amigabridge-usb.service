@@ -1,6 +1,7 @@
 [Unit]
 Description=AmigaBridge boot-time transfer queue synchronization and writable USB mass storage
-After=local-fs.target smbd.service
+After=local-fs.target systemd-modules-load.service
+Before=smbd.service amigabridge-ftp.service
 ConditionPathExists=/var/lib/amigabridge/setup.done
 [Service]
 Type=oneshot
