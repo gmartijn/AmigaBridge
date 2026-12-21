@@ -1,0 +1,11 @@
+[Unit]
+Description=AmigaBridge application update
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/amigabridge/setup.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/amigabridge-update
+TimeoutStartSec=10min
+UMask=0077
