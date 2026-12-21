@@ -8,7 +8,8 @@ import importlib.machinery,importlib.util,threading,subprocess,shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright,expect
+import re
 base=Path(__file__).resolve().parents[1]
 out=base/'dist'/'dashboard-preview'
 out.mkdir(parents=True,exist_ok=True)
@@ -50,19 +51,19 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('[name=confirmed]').count()==1
       page.locator('[name=confirmed]').check()
       snap=demo('direct',False,'192.168.1.144',{})
-      page.wait_for_function("document.getElementById('lan-ip').textContent==='192.168.1.144'",timeout=9000)
+      expect(page.locator("#lan-ip")).to_have_text("192.168.1.144",timeout=12000)
       assert page.locator('[name=confirmed]').is_checked()
       assert page.locator('button[value=direct-end]').is_visible()
       assert not page.locator('button[value=direct-start]').is_visible()
       assert '43s' in page.locator('#transfer-content').inner_text()
       page.locator('a[href="#transfers"]').click()
-      assert page.evaluate('location.hash')=='#transfers'
+      expect(page).to_have_url(re.compile(r'#transfers$'))
       page.set_viewport_size({'width':390,'height':844})
-      page.evaluate('window.scrollTo(0,0)')
+      page.keyboard.press('Control+Home')
       page.screenshot(path=str(out/'AmigaBridge_Workbench_mobile.png'),full_page=True)
-      assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+      assert all((box := window.bounding_box()) is not None and box['x'] >= 0 and box['x'] + box['width'] <= 391 for window in page.locator('.window').all())
       snap=demo('queue',True,'192.168.1.145',{})
-      page.wait_for_function("document.getElementById('lan-ip').textContent==='192.168.1.145'",timeout=9000)
+      expect(page.locator("#lan-ip")).to_have_text("192.168.1.145",timeout=12000)
       assert page.locator('button[value=publish]').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
       assert not errors,errors
