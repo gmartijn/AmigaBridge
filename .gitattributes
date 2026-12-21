@@ -1,0 +1,10 @@
+# Linux scripts and boot payloads must retain Unix line endings.
+*.sh text eol=lf
+*.ps1 text eol=lf
+payload/amigabridge text eol=lf
+payload/amigabridge-setup text eol=lf
+payload/amigabridge-web text eol=lf
+payload/amigabridge-webctl text eol=lf
+payload/*.service text eol=lf
+payload/*.example text eol=lf
+payload/*.txt text eol=lf
