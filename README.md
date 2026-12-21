@@ -172,4 +172,12 @@ The tests cover file transfer, collision preservation, identical-file handling a
 
 **Always safely eject and shut down before removing power.** The writable image contains Amiga-side changes and must be backed up before filesystem repair or reflashing. If FAT32 verification fails, the drive is kept disconnected rather than automatically reformatted.
 
+## Support this project
+
+If AmigaBridge makes your THEA1200 experience a little easier, voluntary donations are appreciated and help support further development and hardware testing.
+
+[Donate via PayPal](https://www.paypal.com/cgi-bin/webscr?cmd=_donations&business=gmartijn%40yahoo.com&item_name=AmigaBridge&currency_code=EUR) — `gmartijn@yahoo.com`
+
+Thank you for supporting AmigaBridge!
+
 This project is independent of Retro Games Ltd and Raspberry Pi Ltd.
