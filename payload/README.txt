@@ -120,3 +120,19 @@ installer from the latest checkout. It is disabled by default, uses
 a unique amigaftp account and port 21, and writes to /incoming.
 Plain FTP is unencrypted; use only a trusted LAN. Finish transfers
 and safely eject USB before syncing. Do not forward FTP ports.
+
+
+LIVE TRANSFER STATUS AND DIRECT FTP
+----------------------------------
+The dashboard refreshes transfer status every five seconds, showing
+queued files, current sizes, observable open write handles, and
+progress during queue-to-USB synchronization.
+Optional Direct FTP disconnects THEA1200 USB while the Pi mounts the
+actual FAT32 drive under /usb in the FTP client. Select Direct FTP (auto return) or (manual return) only after safely
+ejecting the USB drive and finishing transfers.
+Direct uploads bypass the queue, can overwrite/delete Amiga saves, and
+are not archived. Finish transfers and select End Direct FTP & reconnect
+USB before using THEA1200 again. In auto-return mode, the Pi reconnects
+after 60 seconds with no FTP traffic or active clients. Close your FTP
+client when finished. Initial grace is two minutes. Never attempt simultaneous writable
+access. See the repository README for recovery after interrupted power.
