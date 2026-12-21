@@ -258,6 +258,40 @@ the marker, forcibly mount the disk, or format the image. Back up the image
 before investigating any FAT32 errors. Existing installations can obtain both
 features through the application updater; no new SD image is required.
 
+### Recovering from a Direct FTP FAT32 check failure
+
+A message such as `Leaving filesystem unchanged` means the read-only check
+(`fsck.vfat -n`) detected inconsistencies but did not repair them. Dirty-bit
+and boot-sector warnings alone may be minor, but differing FAT copies or
+orphaned clusters need investigation. Do not ignore the non-zero check result
+or manually remove the Direct FTP marker.
+
+Finish all transfers and close the FTP client. Ensure THEA1200 is safely
+ejected and USB is disconnected. After updating AmigaBridge and attempting
+`sudo amigabridge direct-end` (which must have unmounted the image), run:
+
+```sh
+sudo amigabridge status
+sudo amigabridge direct-repair
+```
+
+This **explicit CLI-only recovery** works only with an offline image and the
+Direct FTP recovery marker. It creates a separate sparse backup under
+`/var/lib/amigabridge/fat32-recovery-*/amiga.img`, flushes it to disk, and
+then runs the dosfstools automatic repair and verification pass. Repair can
+salvage orphaned chains into recovery files, alter metadata or truncate
+damaged files. The backup preserves the pre-repair image. No USB attachment
+is allowed until a fresh read-only FAT check succeeds; ordinary FTP is then
+restored. If the check still fails, the backup remains and USB stays
+disconnected. Never force a connection. A backup on the same SD card does
+not protect against SD failure; copy it to another device when possible.
+
+Allow several minutes (potentially much longer on a Pi Zero W). Keep power
+connected and ensure sufficient free SD space. If the backup fails, no
+repair is attempted. If there is insufficient space, arrange an offline
+backup to external storage and manual recovery instead. Automatic return
+continues to use read-only verification and never runs repair automatically.
+
 ## Troubleshooting
 
 The original Raspberry Pi Zero W Rev 1.1 is the intended target. You can test AmigaBridge using a PC as the USB host instead of THEA1200. Wi-Fi reachability confirms that the Pi has booted; it does **not** mean the virtual USB disk is ready yet.

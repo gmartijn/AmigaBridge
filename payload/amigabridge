@@ -103,7 +103,7 @@ def direct_device():
 
 def check_direct_disk(dev):
     if subprocess.run(["fsck.vfat","-n",dev]).returncode!=0:
-        raise RuntimeError("FAT32 check failed; keep USB disconnected and preserve the image before repair.")
+        raise RuntimeError("FAT32 check failed; USB stays disconnected. After Direct FTP is unmounted, run sudo amigabridge direct-repair to back up and repair the image, then verify before reconnecting.")
 
 def ftp_enabled():
     return FTP_USERS.is_file() and subprocess.run(["systemctl","is-enabled","--quiet",FTP]).returncode==0
@@ -180,6 +180,8 @@ def direct_end(reconnect=True,restart_ftp=True):
         run("sync")
         run("umount",DIRECT_MOUNT)
         if DIRECT_MOUNT.is_mount(): raise RuntimeError("Direct FTP filesystem remains mounted.")
+        # Also flush the backing SD filesystem after the FAT driver has completed unmount.
+        run("sync")
     if dev is None: dev=loop(read_only=True)
     try:
         check_direct_disk(dev)
@@ -195,6 +197,54 @@ def direct_end(reconnect=True,restart_ftp=True):
     finally:
         if restart_ftp and ftp_enabled():
             run("systemctl","start","--no-block",FTP)
+
+def direct_repair():
+    """Explicit, offline recovery only. Never run automatically at boot or on idle."""
+    if not DIRECT.exists() or DIRTY.exists() or not IMAGE.is_file():
+        raise RuntimeError("Direct FTP recovery is not available for this image state.")
+    if gadget_owns_image() or DIRECT_MOUNT.is_mount() or MOUNT.is_mount() or direct_device() is not None:
+        raise RuntimeError("Image is still in use. Finish transfers and run direct-end first; never repair a mounted or exported disk.")
+    state=subprocess.run(["systemctl","is-active",FTP],capture_output=True,text=True).stdout.strip()
+    if state in ("active","activating","reloading","deactivating"):
+        run("systemctl","stop",FTP)
+    # The controller lock and persistent marker prevent USB/publish/FTP
+    # handoffs while making the backup. No FAT writes before it is durable.
+    size=IMAGE.stat()
+    if shutil.disk_usage(DATA).free < size.st_blocks*512 + 256*1024**2:
+        raise RuntimeError("Not enough free SD space for a safe backup; copy the offline image to external storage before manual repair.")
+    directory=pathlib.Path(tempfile.mkdtemp(prefix="fat32-recovery-",dir=DATA))
+    partial=directory/"amiga.img.incomplete"
+    backup=directory/"amiga.img"
+    log(f"Backing up the offline image to {backup} (this may take several minutes)...")
+    try:
+        run("cp","--sparse=always","--reflink=auto","--",IMAGE,partial)
+        if partial.stat().st_size!=size.st_size:
+            raise RuntimeError("Backup size differs from original; refusing repair.")
+        run("sync","-f",partial)
+        partial.rename(backup)
+        run("sync")
+    except Exception as exc:
+        raise RuntimeError(f"Backup not completed; no filesystem repair attempted. Inspect {directory}: {exc}") from exc
+    log(f"Backup saved: {backup}")
+    if gadget_owns_image() or DIRECT_MOUNT.is_mount() or MOUNT.is_mount() or direct_device() is not None:
+        raise RuntimeError("Image became busy; refusing repair. Backup has been preserved.")
+    dev=loop()
+    try:
+        # dosfstools may return 1 even after repairing recoverable errors.
+        # Neither that status nor a successful repair is proof of consistency.
+        log("Repairing FAT32 metadata and salvaging recoverable lost chains...")
+        result=subprocess.run(["fsck.vfat","-a","-V",dev])
+        if result.returncode not in (0,1):
+            raise RuntimeError(f"FAT32 repair failed (exit {result.returncode}); backup preserved at {backup}.")
+        run("sync")
+    finally:
+        run("losetup","-d",dev)
+    if direct_device() is not None:
+        raise RuntimeError("Repair loop device still associated; keep USB disconnected.")
+    # direct_end performs a new read-only check, clears the interlock only
+    # on success, and restores USB and normal FTP.
+    direct_end()
+    log(f"Recovery complete. Keep the pre-repair backup at {backup}.")
 
 def direct_record():
     try:
@@ -628,7 +678,7 @@ def status():
     print("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-watch"])
+    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-repair","direct-watch"])
     parser.add_argument("--session",default="")
     args=parser.parse_args()
     arg=args.command
@@ -648,6 +698,7 @@ def main():
         elif arg=="direct-start": direct_start()
         elif arg=="direct-start-manual": direct_start(auto_return=False)
         elif arg=="direct-end": direct_end()
+        elif arg=="direct-repair": direct_repair()
         elif arg=="disconnect":
             if direct_active(): raise RuntimeError("Exit Direct FTP mode instead.")
             detach()
