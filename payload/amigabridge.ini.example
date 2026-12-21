@@ -5,6 +5,9 @@ wifi_password = YOUR_WIFI_PASSWORD
 # This is the password for Linux SSH and the Samba share (username amiga).
 # Choose at least 12 characters, do not quote values.
 admin_password = CHOOSE_A_STRONG_PASSWORD
+# Optional distinct management dashboard password (12–128 bytes).
+# Leave empty to use admin_password.
+web_password =
 country = NL
 # 24 GiB requires a 64 GB or larger card; use 10 for 32 GB.
 usb_size_gib = 24

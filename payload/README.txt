@@ -1,4 +1,4 @@
-AMIGABRIDGE v1.1 – HEADLESS SETUP, WRITABLE USB
+AMIGABRIDGE v1.2 – HEADLESS SETUP, WRITABLE USB
 For Raspberry Pi Zero W or Zero 2 W and THEA1200
 
 BUILD: Raspberry Pi OS Bookworm Lite 32-bit, official 2026-12-18 release.
@@ -6,7 +6,7 @@ Custom experimental image; not a Retro Games or Raspberry Pi product.
 Source image SHA256: d871a558effbe213200fa4b65d393657768c30a77e363a83033391d76f31de96
 
 INSTALL
-1. Download AmigaBridge_v1.1.img.xz and use Raspberry Pi Imager:
+1. Download AmigaBridge_v1.2.img.xz and use Raspberry Pi Imager:
    Choose Device > Raspberry Pi Zero W; OS > Use custom > select the file
    (decompress .xz first if your flashing app does not support it). Skip
    Imager's OS customisation; this image uses its own configuration.
@@ -24,7 +24,7 @@ INSTALL
    not verified; if the Pi reboots, loses Wi-Fi or disconnects repeatedly,
    use an appropriate powered hub or isolated external power arrangement.
 4. Switch on THEA1200. First boot expands the SD; it may reboot. Allow 10-30
-   minutes or more on Zero W and Internet access for the automatic Samba
+   minutes or more on Zero W and Internet access for the automatic Samba and HTTPS gateway
    installation. Do not interrupt power. The virtual writable USB appears
    when installation finishes.
 5. On the same LAN, open Windows Explorer: \\amigabridge\incoming
@@ -47,13 +47,23 @@ INSTALL
    No reverse sync: files created by THEA1200 remain on the virtual disk.
    Do not use Workbench's live System/Work drives on this virtual USB.
 
-WEB MANAGEMENT (optional, via encrypted SSH tunnel, LAN-only SMB)
-On your PC run (PowerShell/Terminal):
-  ssh -L 8080:127.0.0.1:8080 amiga@amigabridge.local
-Keep that terminal open, then navigate to http://localhost:8080/
+WEB MANAGEMENT (direct HTTPS, no SSH tunnel required)
+From the same private IPv4 Wi-Fi subnet, open:
+  https://amigabridge.local:8443/
+Username: amiga. Password: web_password, or admin_password if left empty.
+First, obtain the unique device CA certificate using the safely removed SD
+card or trusted SSH/SCP: /boot/firmware/AmigaBridge-LAN-CA.crt
+Verify its SHA-256 fingerprint over trusted SSH:
+  sudo amigabridge-webctl fingerprint
+Import the verified CA into your browser/OS trusted certificate store.
+Do not bypass TLS warnings. Use the hostname rather than a numerical IP.
 The dashboard lets you sync, disconnect/connect, view status, shut down.
-The management HTTP server listens only on the Pi's loopback interface.
-Do not expose SSH or SMB on the public Internet. Use only a trusted LAN.
+Nginx authenticates HTTPS requests and allows only the private Wi-Fi subnet.
+Do not expose the dashboard, SMB or SSH on the public Internet.
+If your network changes, reboot or restart amigabridge-web-lan.service.
+To recover via the original SSH tunnel, keep this terminal open:
+  ssh -L 8080:127.0.0.1:8080 amiga@amigabridge.local
+and open http://localhost:8080/ on your computer.
 
 COMMANDS (over SSH):
   sudo amigabridge status

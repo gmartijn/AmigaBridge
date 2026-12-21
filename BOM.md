@@ -1,4 +1,4 @@
-# Bill of materials — AmigaBridge v1.1
+# Bill of materials — AmigaBridge v1.2
 
 The minimal design uses one USB cable for both data and power. The target board is the **original Raspberry Pi Zero W or Zero WH**, which has built-in 2.4 GHz Wi-Fi and USB peripheral mode. A plain Pi Zero without Wi-Fi is not suitable for this exact configuration.
 
@@ -17,7 +17,7 @@ The case is recommended for protection, but is not electrically required.
 
 - Retro Games THEA1200 with a free USB port and an adequate manufacturer-compatible power supply.
 - A PC with a microSD reader, Raspberry Pi Imager and SSH client.
-- 2.4 GHz Wi-Fi network; internet access for the first-boot software installation.
+- 2.4 GHz Wi-Fi network; internet access for the first-boot Samba and HTTPS software installation.
 - No HDMI cable, monitor, keyboard, soldering, external drive or GPIO header is required.
 
 ## Optional

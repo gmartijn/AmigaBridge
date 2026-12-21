@@ -20,12 +20,15 @@ def main():
     ssid=s["wifi_ssid"].strip()
     wifi=s["wifi_password"]
     pw=s["admin_password"]
+    web_pw=s.get("web_password","").strip() or pw
     country=s.get("country","NL").upper()
     size=s.getint("usb_size_gib",24)
     if not ssid or ssid=="YOUR_WIFI_NAME" or wifi=="YOUR_WIFI_PASSWORD" or not 8<=len(wifi)<=63:
         raise RuntimeError("Edit amigabridge.ini with 2.4 GHz WPA2 Wi-Fi credentials.")
     if pw=="CHOOSE_A_STRONG_PASSWORD" or len(pw)<12 or "\n" in pw or "\r" in pw:
         raise RuntimeError("Choose an admin password of at least 12 characters.")
+    if len(web_pw.encode())<12 or len(web_pw.encode())>128 or "\n" in web_pw or "\r" in web_pw:
+        raise RuntimeError("Choose a dashboard password of 12–128 bytes.")
     if not re.fullmatch("[A-Z]{2}",country) or not 4<=size<=28:
         raise RuntimeError("Invalid country or USB size (4 to 28 GiB).")
     # Reserve space for the staging folder, image, and Linux overhead.
@@ -50,10 +53,11 @@ def main():
             break
         time.sleep(5)
     else: raise RuntimeError("Wi-Fi connection failed. Check SSID/password and 2.4 GHz coverage.")
-    status("Wi-Fi connected. Installing Samba packages (Internet required; several minutes).")
+    status("Wi-Fi connected. Installing Samba and HTTPS packages (Internet required; several minutes).")
     env=dict(os.environ,DEBIAN_FRONTEND="noninteractive")
     run("apt-get","-o","Acquire::Retries=3","update",env=env)
-    run("apt-get","-y","--no-install-recommends","install","samba","rsync","dosfstools","openssl",env=env)
+    run("apt-get","-y","--no-install-recommends","install","samba","rsync","dosfstools","openssl","nginx-light",env=env)
+    run("systemctl","disable","--now","nginx.service")
     run("systemctl","stop","smbd.service")
     run("systemctl","disable","--now","nmbd.service")
     for share in ("incoming","sent"):
@@ -95,15 +99,17 @@ def main():
 """)
     run("testparm","-s",stdout=subprocess.DEVNULL)
     run("smbpasswd","-a","-s","amiga",input=pw+"\n"+pw+"\n",text=True,stdout=subprocess.DEVNULL)
+    run("/usr/local/sbin/amigabridge-webctl","configure","--password-stdin",input=web_pw+"\n",text=True)
     (DATA/"size-gib").write_text(str(size)+"\n")
     status("Creating the virtual FAT32 USB drive. Please wait.")
     run("/usr/local/sbin/amigabridge","publish")
     run("systemctl","enable","--now","smbd.service")
-    run("systemctl","enable","amigabridge-usb.service","amigabridge-web.service")
+    run("systemctl","enable","amigabridge-usb.service","amigabridge-web.service","amigabridge-web-lan.service")
     run("systemctl","start","amigabridge-web.service")
+    run("systemctl","start","--no-block","amigabridge-web-lan.service")
     (DATA/"setup.done").touch()
     CONFIG.unlink(missing_ok=True)
-    status("READY: \\\\amigabridge\\incoming | SSH: amiga@amigabridge.local | Web via SSH tunnel: http://localhost:8080")
+    status("READY: \\\\amigabridge\\incoming | SSH: amiga@amigabridge.local | Web: https://amigabridge.local:8443 (trust device CA first)")
     log=DATA/"setup.done"
     os.sync()
 if __name__=="__main__":

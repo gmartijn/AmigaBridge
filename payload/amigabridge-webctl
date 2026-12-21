@@ -1,0 +1,207 @@
+#!/usr/bin/python3
+"""Configure the LAN-only TLS gateway for AmigaBridge's loopback dashboard."""
+import argparse
+import getpass
+import grp
+import ipaddress
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import sys
+import tempfile
+
+CONF = pathlib.Path("/etc/amigabridge")
+BOOT = pathlib.Path("/boot/firmware")
+RUNTIME = pathlib.Path("/run/amigabridge-nginx")
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(x) for x in
+                         ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+NAMES = ("amigabridge.local", "amigabridge")
+PORT = 8443
+
+def run(*args, **kw):
+    return subprocess.run([str(x) for x in args], check=True, **kw)
+
+def write_secure(path, data, mode=0o600, gid=0):
+    """Atomically replace a root-owned file, with an explicit mode."""
+    path = pathlib.Path(path)
+    fd, temporary = tempfile.mkstemp(prefix=".new-", dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        os.fchown(fd, 0, gid)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        pathlib.Path(temporary).unlink(missing_ok=True)
+
+def validate_password(password):
+    if (len(password.encode()) < 12 or len(password.encode()) > 128 or
+            any(c in password for c in ("\n", "\r", "\x00"))):
+        raise ValueError("Choose a web password of 12–128 bytes without line breaks.")
+
+def generate_certificates(destination, temp_dir="/run"):
+    """Generate a per-device CA and leaf; CA private key exists only in tmpfs."""
+    cat = destination / "web-ca.crt"
+    crt = destination / "web-server.crt"
+    key = destination / "web-server.key"
+    if all(p.is_file() for p in (cat, crt, key)):
+        return
+    if any(p.exists() for p in (cat, crt, key)):
+        raise RuntimeError("Incomplete TLS certificate set. Recover from backup or remove the incomplete set locally before reconfiguring.")
+    with tempfile.TemporaryDirectory(prefix="amigabridge-ca-", dir=temp_dir) as d:
+        d = pathlib.Path(d)
+        # Issue a leaf for the device hostname; never persist the CA signing key.
+        extensions = d / "leaf.cnf"
+        extensions.write_text("[leaf]\nbasicConstraints=critical,CA:FALSE\n"
+                              "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                              "extendedKeyUsage=serverAuth\n"
+                              "subjectAltName=DNS:amigabridge.local,DNS:amigabridge\n")
+        quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-sha256",
+            "-days","3650","-subj","/CN=AmigaBridge device CA "+secrets.token_hex(4),
+            "-addext","basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext","keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout",d/"ca.key","-out",d/"ca.crt",**quiet)
+        run("openssl","req","-new","-newkey","rsa:2048","-nodes",
+            "-subj","/CN=amigabridge.local","-keyout",d/"server.key",
+            "-out",d/"server.csr",**quiet)
+        run("openssl","x509","-req","-in",d/"server.csr","-CA",d/"ca.crt",
+            "-CAkey",d/"ca.key","-set_serial","0x"+secrets.token_hex(16),
+            "-days","825","-sha256","-extfile",extensions,"-extensions","leaf",
+            "-out",d/"server.crt",**quiet)
+        run("openssl","verify","-CAfile",d/"ca.crt","-verify_hostname","amigabridge.local",d/"server.crt",**quiet)
+        write_secure(key,(d/"server.key").read_bytes(),0o600)
+        write_secure(crt,(d/"server.crt").read_bytes(),0o644)
+        write_secure(cat,(d/"ca.crt").read_bytes(),0o644)
+
+def configure(password):
+    validate_password(password)
+    gid=grp.getgrnam("www-data").gr_gid
+    CONF.mkdir(mode=0o750,parents=True,exist_ok=True)
+    os.chown(CONF,0,gid)
+    CONF.chmod(0o750)
+    # SHA-512 crypt is supported by nginx's auth_basic_user_file.
+    hashed=run("openssl","passwd","-6","-stdin",input=password+"\n",text=True,
+               stdout=subprocess.PIPE,stderr=subprocess.DEVNULL).stdout.strip()
+    if not hashed.startswith("$6$"):
+        raise RuntimeError("Could not derive the dashboard password verifier.")
+    write_secure(CONF/"web.htpasswd",("amiga:"+hashed+"\n").encode(),0o640,gid)
+    generate_certificates(CONF)
+    # Only the public CA certificate is exposed on the FAT boot partition.
+    (BOOT/"AmigaBridge-LAN-CA.crt").write_bytes((CONF/"web-ca.crt").read_bytes())
+    print("LAN management credentials and TLS certificate configured.")
+    run("openssl","x509","-in",CONF/"web-ca.crt","-noout","-fingerprint","-sha256")
+
+def wlan_networks(info):
+    result=set()
+    for interface in info:
+        if interface.get("ifname")!="wlan0":
+            continue
+        for address in interface.get("addr_info",[]):
+            if address.get("family")!="inet" or address.get("scope")!="global":
+                continue
+            network=ipaddress.ip_interface(f"{address['local']}/{address['prefixlen']}").network
+            if any(network.subnet_of(private) for private in PRIVATE_NETWORKS):
+                result.add(network)
+    if not result:
+        raise RuntimeError("No RFC1918 IPv4 Wi-Fi subnet; LAN management stays blocked.")
+    return sorted(result)
+
+def nginx_config(networks, conf=CONF, runtime=RUNTIME, port=PORT):
+    if not networks:
+        raise RuntimeError("No allowed Wi-Fi networks.")
+    rules="\n".join(f"        allow {n};" for n in networks)
+    return f"""user www-data;
+worker_processes 1;
+pid {runtime}/nginx.pid;
+error_log stderr warn;
+events {{ worker_connections 128; }}
+http {{
+    access_log off;
+    server_tokens off;
+    client_body_temp_path {runtime}/body;
+    proxy_temp_path {runtime}/proxy;
+    fastcgi_temp_path {runtime}/fastcgi;
+    uwsgi_temp_path {runtime}/uwsgi;
+    scgi_temp_path {runtime}/scgi;
+    limit_req_zone $binary_remote_addr zone=ab_rate:1m rate=1r/s;
+    limit_conn_zone $binary_remote_addr zone=ab_conn:1m;
+    server {{
+        listen 0.0.0.0:{port} ssl default_server;
+        server_name amigabridge.local amigabridge;
+        ssl_certificate {conf}/web-server.crt;
+        ssl_certificate_key {conf}/web-server.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:ab_tls:1m;
+        ssl_session_timeout 5m;
+        client_max_body_size 4k;
+        client_header_timeout 10s;
+        client_body_timeout 10s;
+        send_timeout 15s;
+        keepalive_timeout 15s;
+        if ($host !~* ^amigabridge(\\.local)?$) {{ return 421; }}
+{rules}
+        deny all;
+        satisfy all;
+        auth_basic "AmigaBridge";
+        auth_basic_user_file {conf}/web.htpasswd;
+        limit_req zone=ab_rate burst=5 nodelay;
+        limit_req_status 429;
+        limit_conn ab_conn 4;
+        location = / {{
+            limit_except GET POST {{ deny all; }}
+            proxy_pass http://127.0.0.1:8080;
+            proxy_set_header Host 127.0.0.1:8080;
+            proxy_set_header Authorization "";
+            proxy_set_header Connection close;
+            proxy_read_timeout 20s;
+            proxy_buffering off;
+        }}
+        location / {{ return 404; }}
+    }}
+}}
+"""
+
+def render():
+    for name in ("web.htpasswd","web-server.key","web-server.crt"):
+        if not (CONF/name).is_file():
+            raise RuntimeError("LAN web setup is incomplete; run sudo amigabridge-webctl configure.")
+    info=json.loads(run("ip","-j","-4","addr","show","dev","wlan0",
+                         stdout=subprocess.PIPE,text=True).stdout)
+    networks=wlan_networks(info)
+    RUNTIME.mkdir(mode=0o700,parents=True,exist_ok=True)
+    # Nginx worker must be able to traverse the temporary paths.
+    os.chown(RUNTIME,0,grp.getgrnam("www-data").gr_gid)
+    RUNTIME.chmod(0o750)
+    write_secure(RUNTIME/"nginx.conf",nginx_config(networks).encode(),0o600)
+    print("LAN management allowed from: "+", ".join(map(str,networks)))
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command",choices=["configure","render","fingerprint"])
+    parser.add_argument("--password-stdin",action="store_true")
+    args=parser.parse_args()
+    if os.geteuid()!=0:
+        sys.exit("Run using sudo.")
+    if args.command=="configure":
+        if args.password_stdin:
+            password=sys.stdin.readline().rstrip("\r\n")
+        else:
+            password=getpass.getpass("Dashboard password: ")
+            if password!=getpass.getpass("Confirm password: "):
+                sys.exit("Passwords do not match.")
+        configure(password)
+    elif args.command=="render":
+        render()
+    else:
+        run("openssl","x509","-in",CONF/"web-ca.crt","-noout","-fingerprint","-sha256")
+
+if __name__=="__main__":
+    try: main()
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as e:
+        print("LAN management configuration failed:",str(e) if not isinstance(e,subprocess.CalledProcessError) else "a required command failed",file=sys.stderr)
+        sys.exit(1)
