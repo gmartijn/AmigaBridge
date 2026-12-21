@@ -106,3 +106,17 @@ If the ini was deleted and you need to change Wi-Fi later, use SSH/nmcli
 or reflash (which erases files; back up the share and USB image first).
 If Windows says drive must be formatted after flashing, CANCEL; Windows
 does not understand the Linux partition. Edit only the FAT bootfs partition.
+
+
+OPTIONAL APPLICATION UPDATES AND LEGACY FTP
+------------------------------------------
+See the repository README for installing the updater on older cards.
+New source builds check GitHub main after boot and every six hours.
+Disable automatic updates with auto_update = false before first boot
+or via the authenticated dashboard. Updates install code as root;
+enable only if you trust the repository maintainers.
+Optional legacy FTP requires the separate scripts/enable-ftp.sh
+installer from the latest checkout. It is disabled by default, uses
+a unique amigaftp account and port 21, and writes to /incoming.
+Plain FTP is unencrypted; use only a trusted LAN. Finish transfers
+and safely eject USB before syncing. Do not forward FTP ports.
