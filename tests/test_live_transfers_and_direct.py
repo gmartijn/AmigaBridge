@@ -102,6 +102,82 @@ class DirectTests(unittest.TestCase):
             run.assert_called_with("losetup","-d","/dev/loop7")
         self.assertTrue(self.marker.exists())
 
+    def test_direct_repair_backs_up_before_writes_and_verifies_again(self):
+        self.marker.touch()
+        events=[]
+        def execute(*args,**kwargs):
+            events.append(args)
+            if args[0]=="cp":
+                pathlib.Path(args[-1]).write_bytes(self.image.read_bytes())
+            return subprocess.CompletedProcess(args,0,"","")
+        def repair(args,**kw):
+            if args[0]=="fsck.vfat":
+                backups=list(self.root.glob("fat32-recovery-*/amiga.img"))
+                self.assertEqual(len(backups),1)
+                self.assertEqual(backups[0].read_bytes(),b"test")
+                self.assertTrue(self.marker.exists())
+                events.append(tuple(args))
+                return subprocess.CompletedProcess(args,1)
+            return subprocess.CompletedProcess(args,0,"inactive\n","")
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run",side_effect=execute),patch.object(bridge.subprocess,"run",side_effect=repair),patch.object(bridge,"direct_end",side_effect=lambda:events.append(("verify_and_end",))):
+            bridge.direct_repair()
+        self.assertLess(events.index(("fsck.vfat","-a","-V","/dev/loop7")),events.index(("losetup","-d","/dev/loop7")))
+        self.assertLess(events.index(("losetup","-d","/dev/loop7")),events.index(("verify_and_end",)))
+
+    def test_direct_repair_refuses_busy_image(self):
+        self.marker.touch()
+        self.mounted=True
+        with patch.object(bridge,"loop") as loop,patch.object(bridge,"run") as run:
+            with self.assertRaisesRegex(RuntimeError,"still in use"):
+                bridge.direct_repair()
+            loop.assert_not_called()
+            run.assert_not_called()
+
+    def test_direct_repair_failed_backup_never_touches_disk(self):
+        self.marker.touch()
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"inactive\n","")),patch.object(bridge,"run",side_effect=subprocess.CalledProcessError(1,"cp")),patch.object(bridge,"loop") as loop,patch.object(bridge,"direct_end") as end:
+            with self.assertRaisesRegex(RuntimeError,"Backup not completed"):
+                bridge.direct_repair()
+            loop.assert_not_called()
+            end.assert_not_called()
+        self.assertTrue(self.marker.exists())
+
+    def test_direct_repair_failed_verification_preserves_backup_and_marker(self):
+        self.marker.touch()
+        def execute(*args,**kwargs):
+            if args[0]=="cp": pathlib.Path(args[-1]).write_bytes(self.image.read_bytes())
+            return subprocess.CompletedProcess(args,0,"","")
+        def repair(args,**kwargs):
+            if args[0]=="fsck.vfat": return subprocess.CompletedProcess(args,1)
+            return subprocess.CompletedProcess(args,0,"inactive\n","")
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run",side_effect=execute),patch.object(bridge.subprocess,"run",side_effect=repair),patch.object(bridge,"attach") as attach:
+            with self.assertRaisesRegex(RuntimeError,"FAT32 check failed"):
+                bridge.direct_repair()
+            attach.assert_not_called()
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(next(self.root.glob("fat32-recovery-*/amiga.img")).read_bytes(),b"test")
+
+    def test_direct_repair_fatal_status_does_not_attempt_return(self):
+        self.marker.touch()
+        def execute(*args,**kwargs):
+            if args[0]=="cp": pathlib.Path(args[-1]).write_bytes(self.image.read_bytes())
+            return subprocess.CompletedProcess(args,0,"","")
+        def repair(args,**kwargs):
+            if args[0]=="fsck.vfat": return subprocess.CompletedProcess(args,2)
+            return subprocess.CompletedProcess(args,0,"inactive\n","")
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run",side_effect=execute) as run,patch.object(bridge.subprocess,"run",side_effect=repair),patch.object(bridge,"direct_end") as end:
+            with self.assertRaisesRegex(RuntimeError,"repair failed"):
+                bridge.direct_repair()
+            end.assert_not_called()
+            run.assert_called_with("losetup","-d","/dev/loop7")
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(next(self.root.glob("fat32-recovery-*/amiga.img")).read_bytes(),b"test")
+
+    def test_recovery_panel_explains_safe_repair(self):
+        html=web.direct_panel("recovery")
+        self.assertIn("sudo amigabridge direct-repair",html)
+        self.assertIn("backup",html)
+
     def test_boot_recovers_before_publishing(self):
         self.marker.touch()
         with patch.object(bridge,"direct_end") as end,patch.object(bridge,"publish") as publish:
