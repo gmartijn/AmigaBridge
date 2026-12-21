@@ -52,6 +52,16 @@ write payload/amigabridge-setup /usr/local/sbin/amigabridge-setup
 set_inode_field /usr/local/sbin/amigabridge-setup mode 0100755
 write payload/amigabridge-web /usr/local/sbin/amigabridge-web
 set_inode_field /usr/local/sbin/amigabridge-web mode 0100755
+write payload/amigabridge-ftpctl /usr/local/sbin/amigabridge-ftpctl
+set_inode_field /usr/local/sbin/amigabridge-ftpctl mode 0100755
+write payload/amigabridge-ftp.service /etc/systemd/system/amigabridge-ftp.service
+set_inode_field /etc/systemd/system/amigabridge-ftp.service mode 0100644
+write payload/amigabridge-update /usr/local/sbin/amigabridge-update
+set_inode_field /usr/local/sbin/amigabridge-update mode 0100755
+write payload/amigabridge-update.service /etc/systemd/system/amigabridge-update.service
+set_inode_field /etc/systemd/system/amigabridge-update.service mode 0100644
+write payload/amigabridge-update.timer /etc/systemd/system/amigabridge-update.timer
+set_inode_field /etc/systemd/system/amigabridge-update.timer mode 0100644
 write payload/amigabridge-webctl /usr/local/sbin/amigabridge-webctl
 set_inode_field /usr/local/sbin/amigabridge-webctl mode 0100755
 write payload/amigabridge-web-lan.service /etc/systemd/system/amigabridge-web-lan.service
@@ -69,15 +79,17 @@ CMDS
 # debugfs batch mode does not necessarily return a nonzero code for a failed
 # individual command. Verify the inserted files byte-for-byte before writing.
 debugfs -w -f "$work/debugfs.commands" "$work/root.ext4"
-for name in amigabridge amigabridge-setup amigabridge-web amigabridge-webctl; do
+for name in amigabridge amigabridge-setup amigabridge-web amigabridge-webctl amigabridge-update amigabridge-ftpctl; do
   debugfs -R "dump /usr/local/sbin/$name \"$work/verify-$name\"" "$work/root.ext4"
   cmp "payload/$name" "$work/verify-$name"
   debugfs -R "stat /usr/local/sbin/$name" "$work/root.ext4" | grep -q 'Mode:  0755'
 done
-for name in amigabridge-setup amigabridge-usb amigabridge-web amigabridge-web-lan; do
+for name in amigabridge-setup amigabridge-usb amigabridge-web amigabridge-web-lan amigabridge-update amigabridge-ftp; do
   debugfs -R "dump /etc/systemd/system/$name.service \"$work/verify-$name.service\"" "$work/root.ext4"
   cmp "payload/$name.service" "$work/verify-$name.service"
 done
+debugfs -R "dump /etc/systemd/system/amigabridge-update.timer \"$work/verify-update.timer\"" "$work/root.ext4"
+cmp payload/amigabridge-update.timer "$work/verify-update.timer"
 debugfs -R "stat /etc/systemd/system/multi-user.target.wants/amigabridge-setup.service" "$work/root.ext4" | grep -q 'Fast link dest: "/etc/systemd/system/amigabridge-setup.service"'
 e2fsck -fn "$work/root.ext4"
 python3 - "$raw" "$work/root.ext4" "$root_offset" "$root_bytes" <<'PY'
