@@ -161,11 +161,42 @@ This downloads the pinned official Raspberry Pi OS Bookworm Lite ARMHF image, ve
 
 A previously downloaded official image may be supplied using `BASE_IMAGE=/path/to/official.img.xz`. Use `--raw` to skip compression. Fresh builds are functionally equivalent, not guaranteed byte-identical to the original v1.1 artifact, because file timestamps and compression may differ. The [checksum](AmigaBridge_v1.1.img.xz.sha256) refers to the original delivered v1.1 image, not a reconstruction. The binary image is intentionally excluded from Git history.
 
+### Build on Windows 10/11
+
+The [PowerShell wrapper](scripts/build-image-windows.ps1) uses Ubuntu or Debian in WSL 2 to run the same verified Linux builder; it does not require a separate native ext4 implementation, Raspberry Pi, SD card or HDMI cable during the build.
+
+If WSL is not already installed, run this once in an Administrator PowerShell (see [Microsoft's WSL installation guide](https://learn.microsoft.com/windows/wsl/install)):
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Reboot if prompted, launch Ubuntu once and create its Linux user/password. Check your distribution name with `wsl --list --verbose`. Make sure you have at least 8 GiB free in WSL and sufficient Windows disk space for the WSL virtual disk and final image (10–12 GB or more recommended).
+
+From the repository's root in PowerShell, run:
+
+```powershell
+.\scripts\build-image-windows.ps1 -InstallDependencies
+```
+
+This installs the required packages inside WSL (sudo may request your WSL password), downloads the pinned Raspberry Pi OS base, checks its SHA-256, builds in WSL's Linux filesystem, verifies the image and copies the output back to the Windows `dist` folder. The PowerShell script also checks the copied artifact using `Get-FileHash`.
+
+After the dependencies are installed, simply run `.\scripts\build-image-windows.ps1`. Optional parameters:
+
+| Parameter | Effect |
+| --- | --- |
+| `-Distribution Ubuntu-24.04` | Use a particular installed Debian/Ubuntu WSL distribution instead of the default `Ubuntu`. |
+| `-InstallDependencies` | Install or repair the Linux build prerequisites. |
+| `-Raw` | Produce an uncompressed `.img` instead of `.img.xz`. |
+| `-BaseImage "C:\Downloads\official.img.xz"` | Use a previously downloaded **pinned official Raspberry Pi OS** base image (its checksum must match; not a previous AmigaBridge release). |
+
+The default output is `dist\AmigaBridge_v1.2.img.xz` plus `dist\AmigaBridge_v1.2.img.xz.sha256`. Select the image via **Use custom** in Raspberry Pi Imager, then follow the headless configuration steps above. The wrapper only builds files; it never flashes or modifies a physical SD card. If PowerShell blocks the script, inspect it and follow your Windows execution-policy requirements rather than changing system-wide settings.
+
 ## Development and validation
 
 ```sh
 python3 -m unittest discover -s tests -v
-bash -n scripts/build-image.sh scripts/enable-lan-web.sh
+bash -n scripts/build-image.sh scripts/enable-lan-web.sh scripts/build-image-wsl.sh
 ```
 
 The tests cover file transfer, collision preservation, identical-file handling and retry behavior using temporary directories, plus TLS certificate and LAN gateway configuration tests. The project is experimental: boot, USB enumeration, write compatibility and host-port power are still unverified on physical THEA1200 / Pi hardware.
