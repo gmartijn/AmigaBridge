@@ -49,14 +49,21 @@ INSTALL
 
 WEB MANAGEMENT (direct HTTPS, no SSH tunnel required)
 From the same private IPv4 Wi-Fi subnet, open:
-  https://amigabridge.local:8443/
+  https://amigabridge.local:8443/ or https://<PI-LAN-IP>:8443/
+  sudo amigabridge-webctl urls   (prints the current IP URL on the Pi)
 Username: amiga. Password: web_password, or admin_password if left empty.
 First, obtain the unique device CA certificate using the safely removed SD
 card or trusted SSH/SCP: /boot/firmware/AmigaBridge-LAN-CA.crt
 Verify its SHA-256 fingerprint over trusted SSH:
   sudo amigabridge-webctl fingerprint
 Import the verified CA into your browser/OS trusted certificate store.
-Do not bypass TLS warnings. Use the hostname rather than a numerical IP.
+Do not bypass TLS warnings. The certificate covers the approved hostname
+and assigned private IPv4 Wi-Fi address(es). If the IP changes, restarting
+the gateway issues a new CA and certificate; verify and trust the new CA,
+removing the old one from the client trust store. Reserve the Pi's address
+in your router's DHCP settings to keep its URL and CA stable.
+Older v1.2 images may return HTTP 421 for IP URLs; run the latest source's
+scripts/enable-lan-ip.sh over SSH using sudo. No reflashing is needed.
 The dashboard lets you sync, disconnect/connect, view status, shut down.
 Nginx authenticates HTTPS requests and allows only the private Wi-Fi subnet.
 Do not expose the dashboard, SMB or SSH on the public Internet.
