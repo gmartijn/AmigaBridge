@@ -11,3 +11,7 @@ web_password =
 country = NL
 # 24 GiB requires a 64 GB or larger card; use 10 for 32 GB.
 usb_size_gib = 24
+
+# Automatically install AmigaBridge application updates from GitHub main.
+# Set false if you prefer manual updates. Trust the repository maintainers.
+auto_update = true
