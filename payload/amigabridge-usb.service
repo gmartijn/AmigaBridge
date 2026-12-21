@@ -6,8 +6,9 @@ ConditionPathExists=/var/lib/amigabridge/setup.done
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/amigabridge publish
+ExecStart=/usr/local/sbin/amigabridge boot-sync
 TimeoutStartSec=45min
-ExecStop=/usr/local/sbin/amigabridge disconnect
+TimeoutStopSec=5min
+ExecStop=/usr/local/sbin/amigabridge stop
 [Install]
 WantedBy=multi-user.target
