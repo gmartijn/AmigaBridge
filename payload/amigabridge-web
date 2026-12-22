@@ -1,12 +1,18 @@
 #!/usr/bin/python3
 """Loopback dashboard behind the authenticated LAN gateway or SSH tunnel."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import base64, html, ipaddress, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
+import base64, fcntl, html, ipaddress, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
 from pathlib import Path
 TOKEN=secrets.token_urlsafe(32)
 CMD="/usr/local/sbin/amigabridge"
 lock=threading.Lock()
 recent="No operation this session."
+update_notice=""
+UPDATE_LOCK=Path("/run/lock/amigabridge-update.lock")
+UPDATE_SERVICE="amigabridge-update.service"
+UPDATE_TIMER="amigabridge-update.timer"
+UPDATE_PHASES={"recovering":"Recovering interrupted update","checking":"Checking GitHub","validating":"Validating application files","installing":"Installing update","restarting":"Restarting dashboard","updated":"Update installed","current":"Already up to date","deferred":"Update deferred","failed":"Update failed","interrupted":"Update interrupted","idle":"Awaiting update check","working":"Update service running"}
+UPDATE_ACTIVE={"recovering","checking","validating","installing","restarting"}
 UPDATE_ACTIONS = {
     "update": ["systemctl", "start", "--no-block", "amigabridge-update.service"],
     "enable-update": ["systemctl", "enable", "--now", "amigabridge-update.timer"],
@@ -413,6 +419,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 9px 0 0; font-size
 .update-info { font-size: 13px; line-height: 1.7; margin: 0; }
 .update-message { background: var(--paper); padding: 9px; border: 1px solid #8e9ba2; margin-bottom: 12px; }
 .update-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+#update-progress[hidden] { display: none; }
+#update-phase { font-weight: bold; margin-bottom: 5px; }
+#update-notice:empty { display: none; }
 @media (max-width: 1050px) {
   .desktop { grid-template-columns: 105px minmax(0,1fr); gap: 14px; padding: 20px 15px 28px; }
   .content-grid { grid-template-columns: minmax(250px,.85fr) minmax(0,1.15fr); gap: 13px; }
@@ -468,7 +477,7 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         document.getElementById('ftp-state').textContent=snapshot.ftp_active===true?'Active · port 21 · amigaftp (unencrypted)':snapshot.ftp_active===false?'Inactive · optional legacy transfer':'Status unavailable';
         document.getElementById('activity-state').textContent=snapshot.busy?'Operation running':'Idle';
         document.getElementById('activity-log').textContent=snapshot.activity;
-        document.querySelectorAll('button[data-operation]').forEach(button=>{{
+        document.querySelectorAll('#usb button[data-operation]').forEach(button=>{{
           const mode=button.dataset.mode;
           const matches=!mode || (mode==='direct' ? snapshot.mode!=='queue' : snapshot.mode==='queue');
           button.hidden=!matches;
@@ -486,6 +495,84 @@ POLL_SCRIPT="""<script nonce="{nonce}">
 </script>"""
 
 
+UPDATE_SCRIPT="""<script nonce="{nonce}">
+(function() {{
+  const form=document.getElementById('update-form');
+  if (!form) return;
+  const refresh=document.getElementById('update-refresh');
+  const check=document.getElementById('update-check'), toggle=document.getElementById('update-toggle');
+  const get=id=>document.getElementById(id);
+  let sending=false, waitingUntil=0, healthy=true, last=null, errorText='';
+  function controls() {{
+    const disabled=sending || !healthy || !last || last.busy || Date.now()<waitingUntil;
+    check.disabled=disabled;
+    toggle.disabled=disabled || last?.timer_enabled==null;
+  }}
+  function render(status) {{
+    last=status;
+    get('update-timer').textContent=status.timer_enabled===true?'Enabled':status.timer_enabled===false?'Disabled':'Unavailable';
+    get('update-installed').textContent=status.installed_sha;
+    get('update-available').textContent=status.available_sha || 'Not checked';
+    get('update-checked').textContent=status.checked_at;
+    get('update-phase').textContent=status.label;
+    get('update-phase').className=['failed','interrupted'].includes(status.phase)?'failure':['updated','current'].includes(status.phase)?'success':status.running?'running':'';
+    get('update-progress').hidden=!status.running;
+    get('update-message').textContent=status.message;
+    get('update-notice').textContent=errorText || status.notice || '';
+    toggle.value=status.timer_enabled?'disable-update':'enable-update';
+    toggle.textContent=status.timer_enabled?'Disable automatic updates':'Enable automatic updates';
+    // The daemon rotates its CSRF token on restart. Refresh only hidden
+    // credentials so other controls and the eject checkbox remain untouched.
+    if (typeof status.token==='string' && status.token) {{
+      document.querySelectorAll('form input[name="token"]').forEach(input=>{{input.value=status.token;}});
+    }}
+    controls();
+  }}
+  async function poll() {{
+    if (!document.hidden) {{
+      try {{
+        const response=await fetch('/?view=updates',{{cache:'no-store',credentials:'same-origin'}});
+        if (!response.ok) throw new Error('HTTP '+response.status);
+        const status=await response.json();
+        if (typeof status.phase!=='string') throw new Error('Invalid update status');
+        healthy=true;
+        if (status.running) {{ waitingUntil=0; errorText=''; }}
+        render(status);
+        refresh.textContent='Live update status · every 2 seconds';
+      }} catch(error) {{
+        healthy=false; controls();
+        refresh.textContent='Update status unavailable; reconnecting automatically…';
+      }}
+    }}
+    setTimeout(poll,2000);
+  }}
+  form.addEventListener('submit',async event=>{{
+    if (!event.submitter) return; // Normal POST fallback on older browsers.
+    event.preventDefault();
+    if (sending || !healthy || event.submitter.disabled) return;
+    sending=true; errorText=''; controls();
+    get('update-notice').textContent='Submitting request…';
+    try {{
+      const body=new URLSearchParams(new FormData(form));
+      body.set('action',event.submitter.value);
+      const response=await fetch('/',{{method:'POST',credentials:'same-origin',headers:{{Accept:'application/json','Content-Type':'application/x-www-form-urlencoded'}},body}});
+      if (response.status!==202) throw new Error('HTTP '+response.status);
+      waitingUntil=Date.now()+4000;
+      get('update-notice').textContent='Request accepted; waiting for status…';
+    }} catch(error) {{
+      waitingUntil=Date.now()+4000;
+      errorText='Request could not be confirmed. Watch the live status before retrying.';
+      get('update-notice').textContent=errorText;
+      healthy=false;
+    }} finally {{
+      sending=false;
+      controls();
+    }}
+  }});
+  setTimeout(poll,2000);
+}})();
+</script>"""
+
 def branding():
     # A custom local PNG may be supplied by the administrator. No third-party
     # trademark artwork is distributed; the fallback is our own wordmark.
@@ -498,28 +585,92 @@ def branding():
     except OSError:
         pass
     return '<div class="brand-logo wordmark" aria-label="A1200"><span class="brand-bars"></span>A1200</div>'
-def update_panel(busy):
-    enabled=False
+def update_units():
+    """One bounded, read-only systemd query, independent of file-transfer scanning."""
     try:
-        enabled=subprocess.run(["systemctl","is-enabled","--quiet","amigabridge-update.timer"],timeout=5).returncode==0
-        record=json.loads(Path("/var/lib/amigabridge/update-status.json").read_text())
-    except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):
-        record={}
+        result=subprocess.run(["systemctl","show","--no-pager","-p","Id","-p","ActiveState","-p","UnitFileState","-p","Job",UPDATE_SERVICE,UPDATE_TIMER],
+                              capture_output=True,text=True,timeout=2,check=True)
+        units={}
+        for block in (result.stdout or "").strip().split("\n\n"):
+            values=dict(line.split("=",1) for line in block.splitlines() if "=" in line)
+            if values.get("Id"): units[values["Id"]]=values
+        return units
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        return {}
+
+def updater_lock_held():
+    # Also recognize a manually started updater outside systemd. Do not create
+    # or delete the lock, and never wait for an in-progress update.
+    try:
+        with UPDATE_LOCK.open("rb") as guard:
+            try: fcntl.flock(guard,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: return True
+            return False
+    except OSError:
+        return False
+
+def update_snapshot(busy=None):
+    units=update_units()
+    service=units.get(UPDATE_SERVICE,{})
+    timer=units.get(UPDATE_TIMER,{})
+    service_state=service.get("ActiveState","unknown")
+    timer_state=timer.get("UnitFileState","")
+    enabled=timer_state in ("enabled","enabled-runtime") if timer_state else None
+    job=service.get("Job","").split()
+    running=service_state in ("activating","active","reloading","deactivating","refreshing") or bool(job and job[0].isdigit() and int(job[0])>0) or updater_lock_held()
+    try: record=json.loads((DATA/"update-status.json").read_text())
+    except (OSError,ValueError,TypeError): record={}
     if not isinstance(record,dict): record={}
-    sha=html.escape(str(record.get("installed_sha") or "Not recorded")[:40])
-    checked=html.escape(str(record.get("checked_at") or "Not checked"))
-    message=html.escape(str(record.get("message") or "Awaiting first update check."))
-    disabled="disabled" if busy else ""
+    phase=record.get("state","idle")
+    if not isinstance(phase,str) or phase not in UPDATE_PHASES: phase="idle"
+    message=str(record.get("message") or "Awaiting first update check.")[:1000]
+    if phase in UPDATE_ACTIVE and not running and service_state in ("inactive","failed"):
+        phase="interrupted"
+        message="The updater stopped before recording a result. Check the update service journal and retry when ready."
+    elif running and phase not in UPDATE_ACTIVE:
+        phase="working"
+        message="Update service running; waiting for its next status report."
+    if busy is None:
+        busy=lock.locked() or progress_state().get("phase") in ACTIVE_PHASES or (direct_status()!="queue" and idle_state().get("phase")=="returning")
+    return {"phase":phase,"label":UPDATE_PHASES[phase],"message":message,
+            "installed_sha":str(record.get("installed_sha") or "Not recorded")[:40],
+            "available_sha":str(record.get("available_sha") or "")[:40],
+            "checked_at":str(record.get("checked_at") or "Not checked")[:80],
+            "timer_enabled":enabled,"running":running,
+            "busy":bool(busy or lock.locked() or running or service_state=="unknown"),
+            "notice":update_notice,"token":TOKEN}
+
+def update_panel(busy):
+    state=update_snapshot(busy)
+    enabled=state["timer_enabled"]
+    disabled="disabled" if state["busy"] else ""
     toggle="disable-update" if enabled else "enable-update"
     label="Disable automatic updates" if enabled else "Enable automatic updates"
-    return f"""<section id="updates" class="window" aria-labelledby="updates-title"><header class="titlebar"><h2 id="updates-title">Software updates</h2></header><div class="window-body"><p class="update-info">Automatic updates: <b>{'Enabled' if enabled else 'Disabled'}</b><br>Installed commit: <code>{sha}</code><br>Last check: {checked}</p><pre class="update-message">{message}</pre><form class="update-controls" method="post"><input type="hidden" name="token" value="{TOKEN}"><button class="primary" data-operation name="action" value="update" {disabled}>Check &amp; install now</button><button data-operation name="action" value="{toggle}" {disabled}>{label}</button></form><p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></div></section>"""
+    timer_label="Enabled" if enabled is True else "Disabled" if enabled is False else "Unavailable"
+    accent="failure" if state["phase"] in ("failed","interrupted") else "success" if state["phase"] in ("updated","current") else "running" if state["running"] else ""
+    return f"""<section id="updates" class="window" aria-labelledby="updates-title"><header class="titlebar"><h2 id="updates-title">Software updates</h2></header><div class="window-body">
+<p id="update-refresh" class="note">Live update status · every 2 seconds</p>
+<p class="update-info">Automatic updates: <b id="update-timer">{timer_label}</b><br>Installed commit: <code id="update-installed">{safe(state["installed_sha"])}</code><br>Available commit: <code id="update-available">{safe(state["available_sha"] or "Not checked")}</code><br>Last status: <span id="update-checked">{safe(state["checked_at"])}</span></p>
+<div aria-live="polite"><p id="update-phase" class="{accent}"><strong>{safe(state["label"])}</strong></p><progress id="update-progress" aria-label="Software update in progress" {"hidden" if not state["running"] else ""}></progress><pre id="update-message" class="update-message">{safe(state["message"])}</pre><p id="update-notice" class="note">{safe(state["notice"])}</p></div>
+<form id="update-form" class="update-controls" method="post"><input type="hidden" name="token" value="{TOKEN}"><button id="update-check" class="primary" data-operation name="action" value="update" {disabled}>Check &amp; install now</button><button id="update-toggle" data-operation name="action" value="{toggle}" {"disabled" if state["busy"] or enabled is None else ""}>{label}</button></form>
+<p class="note">Updates install application code from GitHub main and may briefly restart this dashboard. USB storage stays connected. Enable only if you trust the repository maintainers.</p></div></section>"""
 
 def worker(command):
-    global recent
+    global recent,update_notice
+    updating=command in UPDATE_ACTIONS
     try:
         result=subprocess.run(UPDATE_ACTIONS.get(command,[CMD,command]),capture_output=True,text=True,timeout=3600)
-        recent=("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
-    except Exception as e: recent=str(e)
+        if updating:
+            if result.returncode:
+                update_notice="Update command failed: "+(result.stderr or result.stdout or "Check the service journal.")[-1000:]
+            elif command=="update": update_notice="Update request accepted by systemd."
+            elif command=="enable-update": update_notice="Automatic update timer enabled."
+            else: update_notice="Automatic update timer disabled."
+        else:
+            recent=("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
+    except Exception as e:
+        if updating: update_notice="Update command failed: "+str(e)[:1000]
+        else: recent=str(e)
     finally: lock.release()
 class Handler(BaseHTTPRequestHandler):
     def valid_host(self):
@@ -535,7 +686,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode("utf-8","replace"))
     def do_GET(self):
-        if not self.valid_host() or self.path not in ("/","/?view=transfers"): self.send_error(404); return
+        if not self.valid_host() or self.path not in ("/","/?view=transfers","/?view=updates"): self.send_error(404); return
+        if self.path=="/?view=updates":
+            self.page(200,json.dumps(update_snapshot()),content_type="application/json; charset=utf-8")
+            return
         snapshot=live_snapshot()
         if self.path=="/?view=transfers":
             self.page(200,json.dumps(snapshot),content_type="application/json; charset=utf-8")
@@ -582,9 +736,9 @@ class Handler(BaseHTTPRequestHandler):
 <section id="activity" class="window" aria-labelledby="activity-title"><header class="titlebar"><h2 id="activity-title">Activity</h2></header>
 <div class="window-body"><div class="activity-head"><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><a href="/">Refresh</a></div><pre id="activity-log" class="console">{safe(snapshot["activity"])}</pre></div></section>
 </div>
-</div></main>{POLL_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
+</div></main>{POLL_SCRIPT.format(nonce=nonce)}{UPDATE_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
     def do_POST(self):
-        global recent
+        global recent,update_notice
         if not self.valid_host() or self.path!="/": self.send_error(403); return
         try: n=int(self.headers.get("Content-Length","0"))
         except ValueError: self.send_error(400); return
@@ -596,8 +750,12 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS: self.send_error(400); return
         if action not in UPDATE_ACTIONS and f.get("confirmed")!=["yes"]: self.send_error(403); return
         if not lock.acquire(False): self.send_error(409,"Operation running"); return
-        recent="Starting "+action
+        if action in UPDATE_ACTIONS: update_notice="Submitting "+action+" request…"
+        else: recent="Starting "+action
         threading.Thread(target=worker,args=(action,),daemon=True).start()
+        if action in UPDATE_ACTIONS and self.headers.get("Accept")=="application/json":
+            self.page(202,json.dumps({"accepted":True}),content_type="application/json; charset=utf-8")
+            return
         self.send_response(303); self.send_header("Location","/"); self.end_headers()
 if __name__=="__main__":
     ThreadingHTTPServer(("127.0.0.1",8080),Handler).serve_forever()
