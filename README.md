@@ -116,7 +116,15 @@ the fixed GitHub `main` branch over HTTPS, rejects non-fast-forward changes,
 validates the allowlisted Python and systemd payloads, and rolls back application
 files if installation fails. It never reformats or mounts the USB image, changes
 the transfer queue, or restarts USB or Samba. An update is deferred if a USB
-operation is running. The dashboard may briefly restart.
+operation is running. The dashboard may briefly restart. The **Software updates** window independently
+refreshes every two seconds and submits checks and timer changes without
+reloading the desktop. It displays the current phase (checking, validating,
+installing, restarting and the final outcome), installed/available commit,
+and timer state. During a restart it retains the last status and retries the
+read-only endpoint automatically; once the service returns, it renews the form
+security token without clearing other controls. The normal five-second
+transfer/status refresh is unchanged. No invented percentage is shown for
+Git fetching or installation.
 
 ```sh
 sudo systemctl start amigabridge-update.service

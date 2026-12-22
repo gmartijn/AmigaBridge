@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from playwright.sync_api import sync_playwright,expect
-import re
+import re,json,urllib.parse
 base=Path(__file__).resolve().parents[1]
 out=base/'dist'/'dashboard-preview'
 out.mkdir(parents=True,exist_ok=True)
@@ -24,14 +24,23 @@ def demo(mode='queue',busy=False,ip='192.168.1.123',state=state):
   return {'html':web.direct_panel(mode,{'phase':'countdown','remaining':43,'message':'No FTP traffic or open sessions; USB returns after 60 seconds of inactivity'})+web.transfer_panel(queue,state),'busy':busy,'usb':'USB: '+('connected (writable)' if mode=='queue' else 'disconnected')+'\nImage: '+('ready' if mode=='queue' else 'mounted for Direct FTP')+'\nMode: '+('USB / queued transfers' if mode=='queue' else 'Direct FTP')+'\nVirtual capacity: 24 GiB\nQueued files: 3\nSD free: 36.2 GiB','activity':'Sync complete: 3 queued files processed.\nUSB connected (writable).','mode':mode,'ftp_configured':True,'lan_ip':ip,'ftp_active':True}
 snap=demo()
 web.live_snapshot=lambda:snap
-web.subprocess=SimpleNamespace(run=lambda *a,**kw:subprocess.CompletedProcess(a,0),TimeoutExpired=subprocess.TimeoutExpired)
+record={"state":"updated","installed_sha":"7bb0efd66a775baf6f0cd2147506b82f9c30d800","checked_at":"2026-12-21T19:11:00+00:00","message":"Update installed; storage and files were left untouched."}
+service_state="inactive"
+outage=False
+web.update_units=lambda:{web.UPDATE_SERVICE:{"ActiveState":service_state,"Job":"0"},web.UPDATE_TIMER:{"UnitFileState":"enabled"}}
+web.updater_lock_held=lambda:False
+real_snapshot=web.update_snapshot
+web.update_snapshot=lambda busy=None:real_snapshot(snap["busy"] if busy is None else busy)
 real_read=Path.read_text
 def read_text(self,*a,**kw):
   if str(self)=='/var/lib/amigabridge/update-status.json':
-    return '{"installed_sha":"7bb0efd66a775baf6f0cd2147506b82f9c30d800","checked_at":"2026-12-21T19:11:00+00:00","message":"Update installed; storage and files were left untouched."}'
+    return json.dumps(record)
   return real_read(self,*a,**kw)
 class PreviewHandler(web.Handler):
     def valid_host(self): return True
+    def do_GET(self):
+      if outage and self.path=="/?view=updates": self.send_error(503,"Simulated dashboard restart");return
+      super().do_GET()
     def do_POST(self): self.send_error(403,'Preview only; all mutations disabled')
 with patch.object(Path,'read_text',read_text):
   server=web.ThreadingHTTPServer(('127.0.0.1',0),PreviewHandler)
@@ -50,6 +59,46 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('#usb-status').inner_text().find('connected (writable)')>=0
       assert page.locator('[name=confirmed]').count()==1
       page.locator('[name=confirmed]').check()
+      # Simulate the AJAX POST in the browser; the preview server still
+      # refuses all mutating requests and never controls a real Pi.
+      posted=[]
+      navigation=[]
+      page.on("framenavigated",lambda frame:navigation.append(frame.url))
+      def simulate_update(route):
+        global service_state,record
+        if route.request.method!="POST":
+          route.continue_()
+          return
+        fields=urllib.parse.parse_qs(route.request.post_data or "")
+        assert fields.get("action")==["update"]
+        assert fields.get("token")==[web.TOKEN]
+        posted.append(fields)
+        service_state="activating"
+        record={**record,"state":"checking","message":"Checking GitHub for updates"}
+        route.fulfill(status=202,content_type="application/json",body='{"accepted":true}')
+      page.route(url,simulate_update)
+      page.locator("#update-check").click()
+      expect(page.locator("#update-phase")).to_have_text("Checking GitHub",timeout=12000)
+      assert len(posted)==1
+      assert page.locator("[name=confirmed]").is_checked()
+      assert page.locator("#update-check").is_disabled()
+      assert page.locator("#update-progress").is_visible()
+      record={**record,"state":"restarting","message":"Restarting the management dashboard"}
+      expect(page.locator("#update-phase")).to_have_text("Restarting dashboard",timeout=12000)
+      outage=True
+      expect(page.locator("#update-refresh")).to_contain_text("reconnecting automatically",timeout=12000)
+      web.TOKEN="rotated-preview-csrf-token"
+      record={**record,"state":"updated","installed_sha":"b"*40,"message":"Update complete"}
+      service_state="inactive"
+      outage=False
+      expect(page.locator("#update-installed")).to_have_text("b"*40,timeout=12000)
+      expect(page.locator("#update-phase")).to_have_text("Update installed")
+      expect(page.locator("#update-check")).to_be_enabled(timeout=12000)
+      assert page.locator("[name=confirmed]").is_checked()
+      for field in page.locator('input[name="token"]').all():
+        expect(field).to_have_value(web.TOKEN)
+      assert not navigation,navigation
+      page.unroute(url,simulate_update)
       snap=demo('direct',False,'192.168.1.144',{})
       expect(page.locator("#lan-ip")).to_have_text("192.168.1.144",timeout=12000)
       assert page.locator('[name=confirmed]').is_checked()
@@ -67,7 +116,7 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('button[value=publish]').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
       assert not errors,errors
-      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, no JS errors.')
+      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, no JS errors.')
       browser.close()
   finally:
     server.shutdown();server.server_close()
