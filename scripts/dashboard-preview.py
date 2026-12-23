@@ -58,6 +58,27 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('#lan-ip').inner_text()=='192.168.1.123'
       assert page.locator('#usb-status').inner_text().find('connected (writable)')>=0
       assert page.locator('[name=confirmed]').count()==1
+      # The ordinary form still requires safe eject. The separate red button
+      # submits exactly one action without the checkbox, using the same token.
+      force_posts=[]
+      def simulate_force(route):
+        if route.request.method!="POST":
+          route.continue_()
+          return
+        fields=urllib.parse.parse_qs(route.request.post_data or "")
+        assert fields.get("action")==["force-publish"]
+        assert fields.get("token")==[web.TOKEN]
+        assert "confirmed" not in fields
+        force_posts.append(fields)
+        route.fulfill(status=303,headers={"Location":url},body="")
+      page.route(url,simulate_force)
+      assert not page.locator('[name=confirmed]').is_checked()
+      page.locator('button[value=publish]').click()
+      assert not force_posts
+      page.locator('#force-publish').click()
+      expect(page.locator('#force-publish')).to_be_visible(timeout=12000)
+      assert len(force_posts)==1
+      page.unroute(url,simulate_force)
       page.locator('[name=confirmed]').check()
       # Simulate the AJAX POST in the browser; the preview server still
       # refuses all mutating requests and never controls a real Pi.
@@ -136,6 +157,7 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('[name=confirmed]').is_checked()
       assert page.locator('button[value=direct-end]').is_visible()
       assert not page.locator('button[value=direct-start]').is_visible()
+      assert not page.locator('#force-publish').is_visible()
       assert '43s' in page.locator('#transfer-content').inner_text()
       page.locator('a[href="#transfers"]').click()
       expect(page).to_have_url(re.compile(r'#transfers$'))
@@ -146,9 +168,10 @@ with patch.object(Path,'read_text',read_text):
       snap=demo('queue',True,'192.168.1.145',{})
       expect(page.locator("#lan-ip")).to_have_text("192.168.1.145",timeout=12000)
       assert page.locator('button[value=publish]').is_disabled()
+      assert page.locator('#force-publish').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
       assert not errors,errors
-      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, no JS errors.')
+      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, one-click forced sync and normal checkbox validation, no JS errors.')
       browser.close()
   finally:
     server.shutdown();server.server_close()
