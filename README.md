@@ -104,6 +104,22 @@ sent does not mean the file was queued: wait for the server confirmation.
 Files are streamed in small chunks rather than held entirely in Pi memory.
 The HTTPS gateway retains its authentication and private-subnet restrictions.
 
+### DANGER: one-click force sync
+
+The red **DANGER: Force sync & reconnect** button in **USB management**
+disconnects USB, publishes the incoming queue and reconnects USB in a single
+action, without requiring the safe-eject confirmation checkbox or a second
+prompt. Use only after uploads and Amiga-side writes are finished; you are
+responsible for ensuring the host has stopped accessing the drive. Abrupt
+disconnection may lose cached writes or corrupt files/saves.
+
+This shortcut uses the same normal publishing command, so controller locks,
+FAT32 integrity checks and non-overwriting file copies remain enforced. If
+verification fails, the drive stays disconnected. It is not available during
+Direct FTP or recovery mode, or while another storage operation is running.
+The normal **Sync queue & reconnect** button continues to require the
+confirmation checkbox and is the recommended option.
+
 ### Live transfer status
 
 The dashboard's **Transfers** section refreshes every five seconds without
