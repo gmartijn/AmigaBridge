@@ -77,6 +77,33 @@ five seconds. No external fonts, scripts, artwork or new services are needed.
 The optional dashboard browser-test workflow produces desktop and mobile PNG
 previews using synthetic transfer data (no real files or device access).
 
+### Drag-and-drop browser uploads
+
+Open **Transfers** and drop one or more files into **Drop files here to add to
+USB**, or click **Choose files…** (also works on phones). The browser displays
+per-file upload progress and whether each file was successfully queued.
+Uploads use the existing authenticated HTTPS dashboard, with no FTP/SMB client
+or additional port needed. Up to 100 files per batch, each at most 4 GiB minus
+one byte (the FAT32 limit); select files rather than entire folders.
+
+1. Drop the files and wait for the **Queued** results.
+2. Finish all activity on THEA1200 and safely eject its USB drive.
+3. In **USB management**, tick the safe-eject confirmation and click
+   **Sync queue & reconnect**. If in Direct FTP mode, end Direct FTP first.
+4. Open USB on THEA1200 again. Alternatively, queued files publish at the next boot.
+
+Browser uploads always go to the separate incoming queue, even in Direct FTP
+mode; they never mount or modify the USB image or automatically eject it.
+An incomplete upload is kept outside the queue and discarded, and the next
+upload cleans up abandoned private partials after a crash. A same-name
+(case-insensitive) queued file is rejected rather than overwritten; existing
+Amiga files remain protected by the normal publishing conflict rules. A
+storage operation or update in progress may temporarily reject an upload.
+If the connection drops, verify the queue before retrying. A browser's 100%
+sent does not mean the file was queued: wait for the server confirmation.
+Files are streamed in small chunks rather than held entirely in Pi memory.
+The HTTPS gateway retains its authentication and private-subnet restrictions.
+
 ### Live transfer status
 
 The dashboard's **Transfers** section refreshes every five seconds without
