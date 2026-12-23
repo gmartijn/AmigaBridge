@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Loopback dashboard behind the authenticated LAN gateway or SSH tunnel."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import base64, fcntl, html, ipaddress, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse
+import base64, fcntl, html, ipaddress, json, os, secrets, shutil, stat, subprocess, threading, time, urllib.parse, tempfile
 from pathlib import Path
 TOKEN=secrets.token_urlsafe(32)
 CMD="/usr/local/sbin/amigabridge"
@@ -19,6 +19,80 @@ UPDATE_ACTIONS = {
     "disable-update": ["systemctl", "disable", "--now", "amigabridge-update.timer"],
 }
 STAGE=Path("/srv/amigabridge/incoming")
+CONTROLLER_LOCK=Path("/run/lock/amigabridge.lock")
+MAX_UPLOAD=2**32-1
+UPLOAD_RESERVE=256*1024**2
+UPLOAD_CHUNK=128*1024
+
+class UploadError(Exception):
+    def __init__(self,status,message):
+        super().__init__(message)
+        self.status=status
+
+def upload_name(encoded):
+    try:
+        name=urllib.parse.unquote(encoded,encoding="utf-8",errors="strict")
+        if (not name or name in (".","..") or name.endswith((".", " ")) or
+            any(c in name for c in '<>:"/\\|?*') or any(ord(c)<32 or ord(c)==127 for c in name) or
+            name.partition(".")[0].upper() in {"CON","PRN","AUX","NUL",*[f"COM{i}" for i in range(1,10)],*[f"LPT{i}" for i in range(1,10)]} or
+            len(name.encode("utf-16-le"))>510 or len(name.encode("utf-8"))>255):
+            raise ValueError()
+        return name
+    except (ValueError,UnicodeError):
+        raise UploadError(400,"Invalid FAT32 filename. Choose a file without reserved characters or path components.")
+
+def receive_upload(stream,name,length):
+    """Write outside the queue, then atomically publish a complete file without replacing anything.
+    Caller holds the same controller lock as publish, direct-mode changes and application updates.
+    """
+    if not 0<=length<=MAX_UPLOAD:
+        raise UploadError(413,"File exceeds the FAT32 limit (4 GiB minus one byte).")
+    # Never create the queue implicitly; first-boot setup must have completed.
+    stage_fd=os.open(STAGE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    temp=None
+    try:
+        stage_stat=os.fstat(stage_fd)
+        private=STAGE.parent/".web-uploads"
+        private.mkdir(mode=0o700,exist_ok=True)
+        st=private.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o077 or st.st_dev!=stage_stat.st_dev:
+            raise UploadError(503,"Upload staging directory is not private or on the same filesystem.")
+        # A crash can leave a private partial, but it can never enter the incoming queue.
+        # The controller lock ensures no second upload is active during cleanup.
+        for leftover in private.glob("upload-*.part"):
+            if stat.S_ISREG(leftover.lstat().st_mode):
+                leftover.unlink()
+        def check_collision():
+            if any(existing.casefold()==name.casefold() for existing in os.listdir(stage_fd)):
+                raise UploadError(409,"A file with this name is already queued. Rename it before uploading.")
+        check_collision()
+        disk=os.fstatvfs(stage_fd)
+        if disk.f_bavail*disk.f_frsize < length+UPLOAD_RESERVE:
+            raise UploadError(507,"Not enough free SD space for this upload.")
+        fd,temp=tempfile.mkstemp(prefix="upload-",suffix=".part",dir=private)
+        with os.fdopen(fd,"wb") as out:
+            remaining=length
+            while remaining:
+                chunk=stream.read(min(UPLOAD_CHUNK,remaining))
+                if not chunk:
+                    raise UploadError(400,"Upload interrupted before all bytes arrived.")
+                out.write(chunk)
+                remaining-=len(chunk)
+            out.flush()
+            os.fchown(out.fileno(),stage_stat.st_uid,stage_stat.st_gid)
+            os.fchmod(out.fileno(),0o660)
+            os.fsync(out.fileno())
+        check_collision()
+        try:
+            os.link(temp,name,dst_dir_fd=stage_fd,follow_symlinks=False)
+        except FileExistsError:
+            raise UploadError(409,"A file with this name is already queued. Rename it before uploading.")
+        os.fsync(stage_fd)
+    finally:
+        if temp is not None:
+            Path(temp).unlink(missing_ok=True)
+        os.close(stage_fd)
+
 DATA=Path("/var/lib/amigabridge")
 PROGRESS=Path("/run/amigabridge-transfer.json")
 PROC=Path("/proc")
@@ -390,6 +464,16 @@ details p { font-size: 12px; }
 .transfer-toolbar { display: flex; align-items: baseline; justify-content: space-between; gap: 7px; flex-wrap: wrap;
   border-bottom: 1px solid #aaaeb0; padding-bottom: 8px; margin-bottom: 10px; }
 .transfer-toolbar p { margin: 0; }
+.upload-box { margin-bottom: 15px; padding: 11px; background: var(--paper); border: 1px solid #77858c; box-shadow: inset 1px 1px #fffef5; }
+.drop-zone { padding: 15px 8px; border: 2px dashed #8295a7; text-align: center; background: #e5e9e9; }
+.drop-zone.dragging { border-color: #315e92; background: #f3d9a2; }
+.drop-zone p { margin: 4px 0 9px; }
+#upload-results { list-style: none; padding: 0; margin: 8px 0 0; max-height: 180px; overflow: auto; font-size: 12px; }
+#upload-results li { padding: 4px 0; border-top: 1px solid #c8c9c0; overflow-wrap: anywhere; }
+#upload-progress[hidden] { display: none; }
+#upload-status { margin-bottom: 0; font-size: 13px; overflow-wrap: anywhere; }
+#upload-form { margin: 0; }
+
 .transfer-state,.file-current { overflow-wrap: anywhere; }
 .receiving,.running { color: #79500d; }
 .waiting { color: #445665; }
@@ -494,6 +578,94 @@ POLL_SCRIPT="""<script nonce="{nonce}">
 }})();
 </script>"""
 
+
+UPLOAD_SCRIPT="""<script nonce="{nonce}">
+(function() {{
+  const form=document.getElementById('upload-form'), zone=document.getElementById('drop-zone');
+  if (!form || !zone) return;
+  const input=document.getElementById('upload-files'), choose=document.getElementById('upload-choose');
+  const status=document.getElementById('upload-status'), progress=document.getElementById('upload-progress');
+  const list=document.getElementById('upload-results'), token=document.getElementById('upload-token');
+  let uploading=false;
+  form.addEventListener('submit',event=>event.preventDefault());
+  choose.disabled=false;
+  choose.addEventListener('click',()=>input.click());
+  input.addEventListener('change',()=>{{ const files=Array.from(input.files); input.value=''; upload(files); }});
+  function hasFiles(event) {{ return Array.from(event.dataTransfer?.types || []).includes('Files'); }}
+  document.addEventListener('dragover',event=>{{ if(hasFiles(event)) event.preventDefault(); }});
+  document.addEventListener('drop',event=>{{ if(hasFiles(event)) event.preventDefault(); }});
+  zone.addEventListener('dragover',event=>{{
+    if (!hasFiles(event)) return;
+    event.preventDefault(); event.dataTransfer.dropEffect=uploading?'none':'copy';
+    if (!uploading) zone.classList.add('dragging');
+  }});
+  zone.addEventListener('dragleave',()=>zone.classList.remove('dragging'));
+  zone.addEventListener('drop',event=>{{
+    event.preventDefault(); zone.classList.remove('dragging');
+    if (uploading) return;
+    const items=Array.from(event.dataTransfer.items || []);
+    if(items.some(item=>item.webkitGetAsEntry?.()?.isDirectory)) {{
+      status.textContent='Select files rather than whole folders.'; return;
+    }}
+    upload(Array.from(event.dataTransfer.files));
+  }});
+  function send(file,index,total) {{
+    return new Promise((resolve,reject)=>{{
+      const xhr=new XMLHttpRequest();
+      xhr.open('POST','/upload');
+      xhr.setRequestHeader('Content-Type','application/octet-stream');
+      xhr.setRequestHeader('X-AmigaBridge-Token',token.value);
+      xhr.setRequestHeader('X-Upload-Name',encodeURIComponent(file.name));
+      xhr.upload.addEventListener('progress',event=>{{
+        if(event.lengthComputable && event.total) {{
+          const percent=Math.round(100*event.loaded/event.total);
+          progress.value=percent;
+          status.textContent=(index+1)+'/'+total+' · '+file.name+' · '+percent+'% sent';
+        }}
+      }});
+      xhr.upload.addEventListener('load',()=>{{
+        progress.removeAttribute('value');
+        status.textContent=(index+1)+'/'+total+' · '+file.name+' · Saving to queue…';
+      }});
+      xhr.addEventListener('load',()=>{{
+        let body=null;
+        try {{ body=JSON.parse(xhr.responseText); }} catch(error) {{}}
+        if(xhr.status===201 && body?.queued===true) resolve();
+        else reject(new Error(body?.error || 'Upload not confirmed (HTTP '+xhr.status+'). Check queue before retrying.'));
+      }});
+      xhr.addEventListener('error',()=>reject(new Error('Connection lost. Check the queue before retrying.')));
+      xhr.addEventListener('abort',()=>reject(new Error('Upload cancelled. Check the queue before retrying.')));
+      xhr.send(file);
+    }});
+  }}
+  async function upload(files) {{
+    if (uploading || !files.length) return;
+    if (files.length>100) {{ status.textContent='Choose up to 100 files per batch.'; return; }}
+    uploading=true; choose.disabled=true; list.replaceChildren(); progress.hidden=false;
+    let good=0;
+    try {{
+      for(let index=0;index<files.length;index++) {{
+        const file=files[index], item=document.createElement('li');
+        item.textContent=file.name+' · waiting'; list.append(item);
+        progress.value=0;
+        status.textContent=(index+1)+'/'+files.length+' · '+file.name+' · Uploading…';
+        try {{
+          if(file.size>4294967295) throw new Error('Too large for FAT32 (4 GiB minus one byte).');
+          await send(file,index,files.length);
+          item.textContent=file.name+' · Queued'; item.className='success'; good++;
+        }} catch(error) {{
+          item.textContent=file.name+' · '+error.message; item.className='failure';
+        }}
+        // Bound request rate for small files on the original Pi Zero.
+        if(index+1<files.length) await new Promise(resolve=>setTimeout(resolve,600));
+      }}
+    }} finally {{
+      uploading=false; choose.disabled=false; progress.hidden=true;
+      status.textContent=good+' of '+files.length+' files queued. '+(good?'Safely eject USB and select Sync queue & reconnect to copy them onto USB.':'Review the errors below.');
+    }}
+  }}
+}})();
+</script>"""
 
 UPDATE_SCRIPT="""<script nonce="{nonce}">
 (function() {{
@@ -731,14 +903,61 @@ class Handler(BaseHTTPRequestHandler):
 </div>
 <div class="column">
 <section id="transfers" class="window" aria-labelledby="transfers-title"><header class="titlebar"><h2 id="transfers-title">Transfers</h2></header>
-<div class="window-body"><div class="transfer-toolbar"><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p></div><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></div></section>
+<div class="window-body"><div class="upload-box">
+<form id="upload-form"><input type="hidden" name="token" id="upload-token" value="{TOKEN}">
+<div id="drop-zone" class="drop-zone"><p><strong>Drop files here to add to USB</strong></p><button id="upload-choose" type="button" disabled>Choose files…</button><input id="upload-files" type="file" multiple hidden></div></form>
+<p class="note">Files are queued safely, even while USB is connected. Safely eject USB, then select Sync queue &amp; reconnect to copy them onto the drive. Max 4 GiB minus one byte per file.</p>
+<progress id="upload-progress" max="100" value="0" aria-label="Browser upload progress" hidden></progress><p id="upload-status" role="status">Ready to receive files.</p><ul id="upload-results"></ul><noscript>Enable JavaScript to upload files.</noscript>
+</div><div class="transfer-toolbar"><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p></div><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></div></section>
 {update_panel(busy)}
 <section id="activity" class="window" aria-labelledby="activity-title"><header class="titlebar"><h2 id="activity-title">Activity</h2></header>
 <div class="window-body"><div class="activity-head"><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><a href="/">Refresh</a></div><pre id="activity-log" class="console">{safe(snapshot["activity"])}</pre></div></section>
 </div>
-</div></main>{POLL_SCRIPT.format(nonce=nonce)}{UPDATE_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
+</div></main>{POLL_SCRIPT.format(nonce=nonce)}{UPDATE_SCRIPT.format(nonce=nonce)}{UPLOAD_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
+    def upload(self):
+        self.close_connection=True
+        def respond(code,message):
+            self.page(code,json.dumps({"error":message}),content_type="application/json; charset=utf-8")
+        token=self.headers.get("X-AmigaBridge-Token","")
+        if not self.valid_host() or not token.isascii() or not secrets.compare_digest(token,TOKEN):
+            respond(403,"Upload not authorized. Refresh the dashboard and try again."); return
+        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type")!="application/octet-stream":
+            respond(400,"Expected a single file with a known length."); return
+        lengths=self.headers.get_all("Content-Length",[])
+        if len(lengths)!=1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0])>10:
+            respond(411,"A valid Content-Length is required."); return
+        length=int(lengths[0])
+        if length>MAX_UPLOAD:
+            respond(413,"File exceeds the FAT32 limit (4 GiB minus one byte)."); return
+        try: name=upload_name(self.headers.get("X-Upload-Name",""))
+        except UploadError as exc:
+            respond(exc.status,str(exc)); return
+        if not lock.acquire(False):
+            respond(409,"Another management operation is running. Try again when it finishes."); return
+        try:
+            with CONTROLLER_LOCK.open("a") as guard:
+                try: fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    respond(409,"USB sync, update or another storage operation is running."); return
+                self.connection.settimeout(30)
+                receive_upload(self.rfile,name,length)
+            self.page(201,json.dumps({"queued":True,"name":name,"size":length}),content_type="application/json; charset=utf-8")
+        except UploadError as exc:
+            respond(exc.status,str(exc))
+        except TimeoutError:
+            respond(408,"Upload timed out; incomplete file was not queued.")
+        except OSError as exc:
+            # An interrupted connection may lose the response after a file was queued.
+            # Do not expose server paths or imply the file is absent in that case.
+            print("Web upload I/O error:",exc,flush=True)
+            respond(507 if exc.errno==28 else 503,"Upload could not be confirmed. Check the queue and free SD space before retrying.")
+        finally:
+            lock.release()
+
     def do_POST(self):
         global recent,update_notice
+        if self.path=="/upload":
+            self.upload(); return
         if not self.valid_host() or self.path!="/": self.send_error(403); return
         try: n=int(self.headers.get("Content-Length","0"))
         except ValueError: self.send_error(400); return

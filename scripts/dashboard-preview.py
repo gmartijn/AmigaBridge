@@ -99,6 +99,38 @@ with patch.object(Path,'read_text',read_text):
         expect(field).to_have_value(web.TOKEN)
       assert not navigation,navigation
       page.unroute(url,simulate_update)
+      # Browser-side multi-file drag and drop and file chooser. Only the route
+      # is simulated; separate HTTP unit tests exercise the real queue writer.
+      uploads=[]
+      def simulate_upload(route):
+        assert route.request.method=="POST"
+        headers=route.request.headers
+        assert headers["x-amigabridge-token"]==web.TOKEN
+        assert headers["content-type"]=="application/octet-stream"
+        name=urllib.parse.unquote(headers["x-upload-name"])
+        uploads.append(name)
+        if name=="duplicate.adf":
+          route.fulfill(status=409,content_type="application/json",body='{"error":"Already queued"}')
+        else:
+          route.fulfill(status=201,content_type="application/json",body='{"queued":true}')
+      page.route(url+"upload",simulate_upload)
+      drag=page.evaluate_handle("""() => {
+        const data = new DataTransfer();
+        data.items.add(new File(['disk'], 'Space Game.adf'));
+        data.items.add(new File(['archive'], 'Tools.lha'));
+        return data;
+      }""")
+      page.locator("#drop-zone").dispatch_event("drop",{"dataTransfer":drag})
+      expect(page.locator("#upload-status")).to_contain_text("2 of 2 files queued",timeout=12000)
+      assert uploads==["Space Game.adf","Tools.lha"],uploads
+      assert page.locator("#upload-results li.success").count()==2
+      expect(page.locator("#upload-progress")).to_be_hidden()
+      page.locator("#upload-files").set_input_files({"name":"duplicate.adf","mimeType":"application/octet-stream","buffer":b"test"})
+      expect(page.locator("#upload-status")).to_contain_text("0 of 1 files queued",timeout=12000)
+      expect(page.locator("#upload-results li.failure")).to_contain_text("Already queued")
+      assert page.locator("[name=confirmed]").is_checked()
+      assert not navigation,navigation
+      page.unroute(url+"upload",simulate_upload)
       snap=demo('direct',False,'192.168.1.144',{})
       expect(page.locator("#lan-ip")).to_have_text("192.168.1.144",timeout=12000)
       assert page.locator('[name=confirmed]').is_checked()
@@ -116,7 +148,7 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('button[value=publish]').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
       assert not errors,errors
-      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, no JS errors.')
+      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, no JS errors.')
       browser.close()
   finally:
     server.shutdown();server.server_close()
