@@ -242,6 +242,7 @@ http {{
             proxy_set_header Authorization "";
             proxy_set_header Connection close;
             proxy_request_buffering off;
+            proxy_ignore_client_abort off;
             proxy_buffering off;
             proxy_send_timeout 30s;
             proxy_read_timeout 60s;
