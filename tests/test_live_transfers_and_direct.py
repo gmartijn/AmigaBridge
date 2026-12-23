@@ -310,6 +310,7 @@ class LiveTests(unittest.TestCase):
             code,headers,body=request("GET","/")
             self.assertEqual(code,200)
             self.assertIn(b"Direct FTP (auto return)",body)
+            self.assertIn(b"DANGER: Force sync &amp; reconnect",body)
             self.assertIn(b'Wi-Fi IP',body)
             self.assertIn(b'id="lan-ip">192.168.1.23',body)
             self.assertIn(b'class="window"',body)
@@ -327,6 +328,47 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(request("GET","/?view=transfers",host="evil.invalid")[0],404)
             self.assertEqual(request("POST","/",f"token={web.TOKEN}&action=direct-start")[0],403)
             self.assertEqual(request("POST","/","token=bad&action=direct-end&confirmed=yes")[0],403)
+
+
+    def test_force_publish_only_bypasses_confirmation_and_reuses_normal_controller(self):
+        server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def request(action,token=web.TOKEN,host="127.0.0.1:8080"):
+            conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+            try:
+                conn.request("POST","/",f"token={token}&action={action}",
+                             {"Host":host,"Content-Type":"application/x-www-form-urlencoded"})
+                response=conn.getresponse();response.read()
+                return response.status
+            finally:
+                conn.close()
+        with patch.object(web,"direct_status",return_value="queue") as mode, patch.object(web,"recent","Idle"), patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"Sync complete","")) as run:
+            self.assertEqual(request("force-publish",token="bad"),403)
+            self.assertEqual(request("force-publish",host="evil.invalid"),403)
+            for action in ("publish","connect","disconnect","shutdown","direct-start","direct-end"):
+                self.assertEqual(request(action),403)
+            for state in ("direct","recovery"):
+                mode.return_value=state
+                self.assertEqual(request("force-publish"),409)
+            mode.return_value="queue"
+            with web.lock:
+                self.assertEqual(request("force-publish"),409)
+            run.assert_not_called()
+            self.assertEqual(request("force-publish"),303)
+            self.assertTrue(web.lock.acquire(timeout=3))
+            web.lock.release()
+            run.assert_called_once_with([web.CMD,"publish"],capture_output=True,text=True,timeout=3600)
+            self.assertIn("Forced sync (no safe-eject confirmation). Completed.",web.recent)
+            run.reset_mock()
+            run.return_value=subprocess.CompletedProcess([],1,"","FAT32 check failed")
+            self.assertEqual(request("force-publish"),303)
+            self.assertTrue(web.lock.acquire(timeout=3))
+            web.lock.release()
+            run.assert_called_once_with([web.CMD,"publish"],capture_output=True,text=True,timeout=3600)
+            self.assertIn("Operation failed.",web.recent)
+            self.assertIn("FAT32 check failed",web.recent)
 
 
 class IdleReturnTests(unittest.TestCase):
