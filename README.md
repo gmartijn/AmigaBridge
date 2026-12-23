@@ -82,6 +82,12 @@ previews using synthetic transfer data (no real files or device access).
 Open **Transfers** and drop one or more files into **Drop files here to add to
 USB**, or click **Choose files…** (also works on phones). The browser displays
 per-file upload progress and whether each file was successfully queued.
+Click **Cancel upload** during an HTTP upload to stop the active request and
+skip the remaining files in that browser batch. Successfully queued files
+stay queued. An interrupted, incomplete file is discarded; if cancellation
+happened just as the completed file was being committed, check the incoming
+queue before retrying. The button does not cancel FTP/SMB transfers or USB
+synchronization.
 Uploads use the existing authenticated HTTPS dashboard, with no FTP/SMB client
 or additional port needed. Up to 100 files per batch, each at most 4 GiB minus
 one byte (the FAT32 limit); select files rather than entire folders.

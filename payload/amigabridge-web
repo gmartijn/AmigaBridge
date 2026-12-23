@@ -474,6 +474,7 @@ details p { font-size: 12px; }
 .drop-zone { padding: 15px 8px; border: 2px dashed #8295a7; text-align: center; background: #e5e9e9; }
 .drop-zone.dragging { border-color: #315e92; background: #f3d9a2; }
 .drop-zone p { margin: 4px 0 9px; }
+.upload-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 #upload-results { list-style: none; padding: 0; margin: 8px 0 0; max-height: 180px; overflow: auto; font-size: 12px; }
 #upload-results li { padding: 4px 0; border-top: 1px solid #c8c9c0; overflow-wrap: anywhere; }
 #upload-progress[hidden] { display: none; }
@@ -594,8 +595,16 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
   const input=document.getElementById('upload-files'), choose=document.getElementById('upload-choose');
   const status=document.getElementById('upload-status'), progress=document.getElementById('upload-progress');
   const list=document.getElementById('upload-results'), token=document.getElementById('upload-token');
-  let uploading=false;
+  const cancel=document.getElementById('upload-cancel');
+  let uploading=false, cancelRequested=false, activeRequest=null, endDelay=null;
   form.addEventListener('submit',event=>event.preventDefault());
+  cancel.addEventListener('click',()=>{{
+    if(!uploading || cancelRequested) return;
+    cancelRequested=true; cancel.disabled=true;
+    status.textContent='Cancelling upload…';
+    if(activeRequest) activeRequest.abort();
+    if(endDelay) endDelay();
+  }});
   choose.disabled=false;
   choose.addEventListener('click',()=>input.click());
   input.addEventListener('change',()=>{{ const files=Array.from(input.files); input.value=''; upload(files); }});
@@ -620,18 +629,20 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
   function send(file,index,total) {{
     return new Promise((resolve,reject)=>{{
       const xhr=new XMLHttpRequest();
+      activeRequest=xhr;
       xhr.open('POST','/upload');
       xhr.setRequestHeader('Content-Type','application/octet-stream');
       xhr.setRequestHeader('X-AmigaBridge-Token',token.value);
       xhr.setRequestHeader('X-Upload-Name',encodeURIComponent(file.name));
       xhr.upload.addEventListener('progress',event=>{{
-        if(event.lengthComputable && event.total) {{
+        if(!cancelRequested && event.lengthComputable && event.total) {{
           const percent=Math.round(100*event.loaded/event.total);
           progress.value=percent;
           status.textContent=(index+1)+'/'+total+' · '+file.name+' · '+percent+'% sent';
         }}
       }});
       xhr.upload.addEventListener('load',()=>{{
+        if(cancelRequested) return;
         progress.removeAttribute('value');
         status.textContent=(index+1)+'/'+total+' · '+file.name+' · Saving to queue…';
       }});
@@ -649,11 +660,13 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
   async function upload(files) {{
     if (uploading || !files.length) return;
     if (files.length>100) {{ status.textContent='Choose up to 100 files per batch.'; return; }}
-    uploading=true; form.dataset.uploading='yes'; choose.disabled=true; list.replaceChildren(); progress.hidden=false;
+    uploading=true; cancelRequested=false; form.dataset.uploading='yes';
+    choose.disabled=true; cancel.disabled=false; list.replaceChildren(); progress.hidden=false;
     document.getElementById('force-publish').disabled=true;
-    let good=0;
+    let good=0, attempted=0, uncertain=false;
     try {{
-      for(let index=0;index<files.length;index++) {{
+      for(let index=0;index<files.length && !cancelRequested;index++) {{
+        attempted++;
         const file=files[index], item=document.createElement('li');
         item.textContent=file.name+' · waiting'; list.append(item);
         progress.value=0;
@@ -663,14 +676,31 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
           await send(file,index,files.length);
           item.textContent=file.name+' · Queued'; item.className='success'; good++;
         }} catch(error) {{
-          item.textContent=file.name+' · '+error.message; item.className='failure';
+          if(cancelRequested) {{
+            uncertain=true;
+            item.textContent=file.name+' · Cancelled in browser; check queue before retrying.'; item.className='waiting';
+          }} else {{
+            item.textContent=file.name+' · '+error.message; item.className='failure';
+          }}
+        }} finally {{
+          activeRequest=null;
         }}
-        // Bound request rate for small files on the original Pi Zero.
-        if(index+1<files.length) await new Promise(resolve=>setTimeout(resolve,600));
+        // Bound request rate for small files on the original Pi Zero. A
+        // cancellation during this delay must not start another request.
+        if(!cancelRequested && index+1<files.length) await new Promise(resolve=>{{
+          const timer=setTimeout(()=>{{ endDelay=null; resolve(); }},600);
+          endDelay=()=>{{ clearTimeout(timer); endDelay=null; resolve(); }};
+        }});
       }}
     }} finally {{
-      uploading=false; form.dataset.uploading='no'; choose.disabled=false; progress.hidden=true;
-      status.textContent=good+' of '+files.length+' files queued. '+(good?'Safely eject USB and select Sync queue & reconnect to copy them onto USB.':'Review the errors below.');
+      uploading=false; activeRequest=null; endDelay=null; form.dataset.uploading='no';
+      choose.disabled=false; cancel.disabled=true; progress.hidden=true;
+      if(cancelRequested) {{
+        status.textContent='Upload cancelled. '+good+' of '+files.length+' files confirmed queued; '+(files.length-attempted)+' not started. '
+          +(uncertain?'The interrupted file might already be queued; check the queue before retrying.':'Previously queued files are unchanged.');
+      }} else {{
+        status.textContent=good+' of '+files.length+' files queued. '+(good?'Safely eject USB and select Sync queue & reconnect to copy them onto USB.':'Review the errors below.');
+      }}
     }}
   }}
 }})();
@@ -919,7 +949,7 @@ class Handler(BaseHTTPRequestHandler):
 <section id="transfers" class="window" aria-labelledby="transfers-title"><header class="titlebar"><h2 id="transfers-title">Transfers</h2></header>
 <div class="window-body"><div class="upload-box">
 <form id="upload-form"><input type="hidden" name="token" id="upload-token" value="{TOKEN}">
-<div id="drop-zone" class="drop-zone"><p><strong>Drop files here to add to USB</strong></p><button id="upload-choose" type="button" disabled>Choose files…</button><input id="upload-files" type="file" multiple hidden></div></form>
+<div id="drop-zone" class="drop-zone"><p><strong>Drop files here to add to USB</strong></p><div class="upload-actions"><button id="upload-choose" type="button" disabled>Choose files…</button><button id="upload-cancel" type="button" disabled>Cancel upload</button></div><input id="upload-files" type="file" multiple hidden></div></form>
 <p class="note">Files are queued safely, even while USB is connected. Safely eject USB, then select Sync queue &amp; reconnect to copy them onto the drive. Max 4 GiB minus one byte per file.</p>
 <progress id="upload-progress" max="100" value="0" aria-label="Browser upload progress" hidden></progress><p id="upload-status" role="status">Ready to receive files.</p><ul id="upload-results"></ul><noscript>Enable JavaScript to upload files.</noscript>
 </div><div class="transfer-toolbar"><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p></div><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></div></section>
@@ -931,7 +961,11 @@ class Handler(BaseHTTPRequestHandler):
     def upload(self):
         self.close_connection=True
         def respond(code,message):
-            self.page(code,json.dumps({"error":message}),content_type="application/json; charset=utf-8")
+            try:
+                self.page(code,json.dumps({"error":message}),content_type="application/json; charset=utf-8")
+            except (BrokenPipeError,ConnectionResetError):
+                # The browser may already have cancelled the request.
+                pass
         token=self.headers.get("X-AmigaBridge-Token","")
         if not self.valid_host() or not token.isascii() or not secrets.compare_digest(token,TOKEN):
             respond(403,"Upload not authorized. Refresh the dashboard and try again."); return
@@ -960,6 +994,10 @@ class Handler(BaseHTTPRequestHandler):
             respond(exc.status,str(exc))
         except TimeoutError:
             respond(408,"Upload timed out; incomplete file was not queued.")
+        except (BrokenPipeError,ConnectionResetError):
+            # A cancelled connection cannot receive a response. The temporary
+            # upload has already been cleaned up by receive_upload's finally.
+            pass
         except OSError as exc:
             # An interrupted connection may lose the response after a file was queued.
             # Do not expose server paths or imply the file is absent in that case.

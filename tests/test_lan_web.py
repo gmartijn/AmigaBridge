@@ -44,7 +44,7 @@ class LanWebTests(unittest.TestCase):
         self.assertLess(cfg.index("allow 10.3.4.0/24;"), cfg.index("deny all;"))
         upload = cfg.split("location = /upload",1)[1].split("location /",1)[0]
         for expected in ("limit_except POST", "client_max_body_size 4294967295;",
-                         "proxy_http_version 1.1;", "proxy_request_buffering off;",
+                         "proxy_http_version 1.1;", "proxy_request_buffering off;", "proxy_ignore_client_abort off;",
                          "proxy_pass http://127.0.0.1:8080;", "limit_req zone=ab_upload_rate"):
             self.assertIn(expected, upload)
         self.assertIn("client_max_body_size 4k;", cfg)

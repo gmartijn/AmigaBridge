@@ -123,6 +123,7 @@ with patch.object(Path,'read_text',read_text):
       # Browser-side multi-file drag and drop and file chooser. Only the route
       # is simulated; separate HTTP unit tests exercise the real queue writer.
       uploads=[]
+      pending_uploads=[]
       def simulate_upload(route):
         assert route.request.method=="POST"
         headers=route.request.headers
@@ -132,6 +133,9 @@ with patch.object(Path,'read_text',read_text):
         uploads.append(name)
         if name=="duplicate.adf":
           route.fulfill(status=409,content_type="application/json",body='{"error":"Already queued"}')
+        elif name=="cancel-me.adf":
+          # Leave the request pending so the actual browser XHR must abort it.
+          pending_uploads.append(route)
         else:
           route.fulfill(status=201,content_type="application/json",body='{"queued":true}')
       page.route(url+"upload",simulate_upload)
@@ -149,6 +153,49 @@ with patch.object(Path,'read_text',read_text):
       page.locator("#upload-files").set_input_files({"name":"duplicate.adf","mimeType":"application/octet-stream","buffer":b"test"})
       expect(page.locator("#upload-status")).to_contain_text("0 of 1 files queued",timeout=12000)
       expect(page.locator("#upload-results li.failure")).to_contain_text("Already queued")
+      assert page.locator("[name=confirmed]").is_checked()
+      assert not navigation,navigation
+      expect(page.locator("#upload-cancel")).to_be_disabled()
+      uploads.clear()
+      with page.expect_request(lambda request: request.url==url+"upload" and request.headers.get("x-upload-name")=="cancel-me.adf",timeout=12000):
+        page.locator("#upload-files").set_input_files([
+          {"name":"queued-first.adf","mimeType":"application/octet-stream","buffer":b"done"},
+          {"name":"cancel-me.adf","mimeType":"application/octet-stream","buffer":b"cancel"},
+          {"name":"never-start.adf","mimeType":"application/octet-stream","buffer":b"do not send"}])
+      expect(page.locator("#upload-cancel")).to_be_enabled()
+      page.locator("#upload-cancel").click()
+      expect(page.locator("#upload-status")).to_contain_text("Upload cancelled. 1 of 3 files confirmed queued; 1 not started.",timeout=12000)
+      expect(page.locator("#upload-progress")).to_be_hidden()
+      expect(page.locator("#upload-cancel")).to_be_disabled()
+      expect(page.locator("#upload-choose")).to_be_enabled()
+      expect(page.locator("#upload-results li.success")).to_contain_text("queued-first.adf")
+      expect(page.locator("#upload-results li.waiting")).to_contain_text("Cancelled in browser")
+      # No more requests should start even after the normal inter-file delay.
+      page.wait_for_timeout(750)
+      assert uploads==["queued-first.adf","cancel-me.adf"],uploads
+      assert pending_uploads
+      # Cancel during the delay after the first successful upload, rather
+      # than during an active request. No second request should start.
+      uploads.clear()
+      page.evaluate("""() => {
+        const observer = new MutationObserver(() => {
+          if(document.querySelector('#upload-results li.success')) {
+            observer.disconnect();
+            document.querySelector('#upload-cancel').click();
+          }
+        });
+        observer.observe(document.querySelector('#upload-results'), {subtree:true,childList:true,attributes:true});
+      }""")
+      page.locator("#upload-files").set_input_files([
+          {"name":"before-delay.adf","mimeType":"application/octet-stream","buffer":b"done"},
+          {"name":"skip-delay.adf","mimeType":"application/octet-stream","buffer":b"skip"}])
+      expect(page.locator("#upload-status")).to_contain_text("Upload cancelled. 1 of 2 files confirmed queued; 1 not started.",timeout=12000)
+      page.wait_for_timeout(750)
+      assert uploads==["before-delay.adf"],uploads
+      # A new upload after cancellation must work normally.
+      page.locator("#upload-files").set_input_files({"name":"retry.adf","mimeType":"application/octet-stream","buffer":b"retry"})
+      expect(page.locator("#upload-status")).to_contain_text("1 of 1 files queued",timeout=12000)
+      assert uploads==["before-delay.adf","retry.adf"]
       assert page.locator("[name=confirmed]").is_checked()
       assert not navigation,navigation
       page.unroute(url+"upload",simulate_upload)
@@ -171,7 +218,7 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('#force-publish').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
       assert not errors,errors
-      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, one-click forced sync and normal checkbox validation, no JS errors.')
+      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, active and inter-file upload cancellation, upload retry, one-click forced sync and normal checkbox validation, no JS errors.')
       browser.close()
   finally:
     server.shutdown();server.server_close()
