@@ -513,6 +513,35 @@ class BrowserUploadTests(unittest.TestCase):
         self.assertEqual(list(private.iterdir()),[])
         self.assertEqual((self.stage/"demo.adf").read_bytes(),b"ADF data")
 
+
+    def test_client_cancellation_discards_partial_and_releases_locks(self):
+        import socket, time
+        self.assertEqual(self.request("already.adf",b"completed")[0],201)
+        private=self.root/".web-uploads"
+        with socket.create_connection(("127.0.0.1",self.server.server_port),timeout=5) as conn:
+            headers=("POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n"
+                     "Content-Type: application/octet-stream\r\n"
+                     f"X-AmigaBridge-Token: {web.TOKEN}\r\nX-Upload-Name: cancelled.adf\r\n"
+                     f"Content-Length: {web.UPLOAD_CHUNK*8}\r\nConnection: close\r\n\r\n")
+            conn.sendall(headers.encode()+b"p"*(web.UPLOAD_CHUNK*2))
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline and not any(p.stat().st_size>0 for p in private.glob("upload-*.part")):
+                time.sleep(.02)
+            self.assertTrue(any(p.stat().st_size>0 for p in private.glob("upload-*.part")))
+            self.assertFalse((self.stage/"cancelled.adf").exists())
+            conn.shutdown(socket.SHUT_RDWR)
+        # Cancellation closes the HTTP stream; the handler must release its
+        # management lock without publishing the partial file.
+        self.assertTrue(web.lock.acquire(timeout=4))
+        web.lock.release()
+        self.assertEqual(list(private.iterdir()),[])
+        self.assertEqual([p.name for p in self.stage.iterdir()],["already.adf"])
+        self.assertEqual((self.stage/"already.adf").read_bytes(),b"completed")
+        # A subsequent HTTP upload also proves the shared controller lock
+        # was released.
+        self.assertEqual(self.request("next.adf",b"next")[0],201)
+        self.assertEqual((self.stage/"next.adf").read_bytes(),b"next")
+
     def test_disk_reserve_and_file_size(self):
         with patch.object(web.os,"fstatvfs",return_value=Mock(f_bavail=1,f_frsize=1)):
             self.assertEqual(self.request()[0],507)
