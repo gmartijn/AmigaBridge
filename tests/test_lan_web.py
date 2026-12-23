@@ -42,6 +42,14 @@ class LanWebTests(unittest.TestCase):
                          'proxy_set_header Authorization "";', "location = /"):
             self.assertIn(expected, cfg)
         self.assertLess(cfg.index("allow 10.3.4.0/24;"), cfg.index("deny all;"))
+        upload = cfg.split("location = /upload",1)[1].split("location /",1)[0]
+        for expected in ("limit_except POST", "client_max_body_size 4294967295;",
+                         "proxy_http_version 1.1;", "proxy_request_buffering off;",
+                         "proxy_pass http://127.0.0.1:8080;", "limit_req zone=ab_upload_rate"):
+            self.assertIn(expected, upload)
+        self.assertIn("client_max_body_size 4k;", cfg)
+        self.assertNotIn("satisfy any", upload)
+        self.assertNotIn("auth_basic off", upload)
         with self.assertRaises(RuntimeError):
             web.nginx_config([], [])
 
