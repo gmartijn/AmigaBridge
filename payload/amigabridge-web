@@ -452,6 +452,12 @@ button:disabled { color: #70797d; cursor: not-allowed; }
 button[hidden] { display: none; }
 button.primary { background: #e9bd73; }
 button.primary:hover:not(:disabled) { background: #f3d9a2; }
+#force-sync-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #aeb9bd; }
+#force-sync-warning { color: var(--danger); font-size: 12px; margin: 0 0 8px; }
+button.danger { width: 100%; background: #8e2b26; color: #fffef5; border-color: #5c1f1b;
+  box-shadow: inset 2px 2px #c46b61, inset -2px -2px #571c19; }
+button.danger:hover:not(:disabled) { background: #a4352f; }
+button.danger:disabled { background: #d5beb8; color: #6b5550; box-shadow: none; }
 button.secondary { grid-column: 1 / -1; }
 .controls { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
 .confirmation { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; font-weight: bold;
@@ -561,11 +567,13 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         document.getElementById('ftp-state').textContent=snapshot.ftp_active===true?'Active · port 21 · amigaftp (unencrypted)':snapshot.ftp_active===false?'Inactive · optional legacy transfer':'Status unavailable';
         document.getElementById('activity-state').textContent=snapshot.busy?'Operation running':'Idle';
         document.getElementById('activity-log').textContent=snapshot.activity;
+        document.getElementById('force-sync-form').hidden=snapshot.mode!=='queue';
         document.querySelectorAll('#usb button[data-operation]').forEach(button=>{{
           const mode=button.dataset.mode;
           const matches=!mode || (mode==='direct' ? snapshot.mode!=='queue' : snapshot.mode==='queue');
           button.hidden=!matches;
-          button.disabled=snapshot.busy || !matches || (button.value.startsWith('direct-start') && !snapshot.ftp_configured);
+          button.disabled=snapshot.busy || !matches || (button.value.startsWith('direct-start') && !snapshot.ftp_configured)
+            || (button.value==='force-publish' && document.getElementById('upload-form').dataset.uploading==='yes');
         }});
         note.textContent='Updated automatically every 5 seconds';
       }} catch (error) {{
@@ -641,7 +649,8 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
   async function upload(files) {{
     if (uploading || !files.length) return;
     if (files.length>100) {{ status.textContent='Choose up to 100 files per batch.'; return; }}
-    uploading=true; choose.disabled=true; list.replaceChildren(); progress.hidden=false;
+    uploading=true; form.dataset.uploading='yes'; choose.disabled=true; list.replaceChildren(); progress.hidden=false;
+    document.getElementById('force-publish').disabled=true;
     let good=0;
     try {{
       for(let index=0;index<files.length;index++) {{
@@ -660,7 +669,7 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
         if(index+1<files.length) await new Promise(resolve=>setTimeout(resolve,600));
       }}
     }} finally {{
-      uploading=false; choose.disabled=false; progress.hidden=true;
+      uploading=false; form.dataset.uploading='no'; choose.disabled=false; progress.hidden=true;
       status.textContent=good+' of '+files.length+' files queued. '+(good?'Safely eject USB and select Sync queue & reconnect to copy them onto USB.':'Review the errors below.');
     }}
   }}
@@ -830,8 +839,10 @@ def update_panel(busy):
 def worker(command):
     global recent,update_notice
     updating=command in UPDATE_ACTIONS
+    forced=command=="force-publish"
+    controller_command="publish" if forced else command
     try:
-        result=subprocess.run(UPDATE_ACTIONS.get(command,[CMD,command]),capture_output=True,text=True,timeout=3600)
+        result=subprocess.run(UPDATE_ACTIONS.get(command,[CMD,controller_command]),capture_output=True,text=True,timeout=3600)
         if updating:
             if result.returncode:
                 update_notice="Update command failed: "+(result.stderr or result.stdout or "Check the service journal.")[-1000:]
@@ -839,7 +850,7 @@ def worker(command):
             elif command=="enable-update": update_notice="Automatic update timer enabled."
             else: update_notice="Automatic update timer disabled."
         else:
-            recent=("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
+            recent=("Forced sync (no safe-eject confirmation). " if forced else "")+("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
     except Exception as e:
         if updating: update_notice="Update command failed: "+str(e)[:1000]
         else: recent=str(e)
@@ -898,6 +909,9 @@ class Handler(BaseHTTPRequestHandler):
 <section id="usb" class="window" aria-labelledby="usb-title"><header class="titlebar"><h2 id="usb-title">USB management</h2></header><div class="window-body">
 <p class="safety">Complete all file copies and safely eject USB before switching modes, syncing or shutting down. Direct FTP disconnects USB and can overwrite or delete Amiga files.</p>
 <form method="post"><input type="hidden" name="token" value="{TOKEN}"><label class="confirmation"><input type="checkbox" name="confirmed" value="yes" required><span>Transfers finished and USB safely ejected (or disconnected).</span></label><div class="controls">{forms}</div></form>
+<form id="force-sync-form" method="post" {"hidden" if snapshot["mode"]!="queue" else ""}><input type="hidden" name="token" value="{TOKEN}">
+<p id="force-sync-warning"><strong>DANGER:</strong> Skips the safe-eject confirmation. Disconnecting USB while THEA1200 is writing can corrupt files or lose saves. Finish uploads and Amiga writes first.</p>
+<button id="force-publish" class="danger" data-operation data-mode="queue" name="action" value="force-publish" aria-describedby="force-sync-warning" {"disabled" if busy or snapshot["mode"]!="queue" else ""}>DANGER: Force sync &amp; reconnect</button></form>
 <details><summary>About queued and Direct FTP modes</summary><p>Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Auto return reconnects after 60 seconds with no FTP traffic or clients. Manual return is useful for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p></details>
 </div></section>
 </div>
@@ -966,10 +980,13 @@ class Handler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(f.get("token",[""])[0],TOKEN):
             self.send_error(403); return
         action=f.get("action",[""])[0]
-        if action not in ("publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS: self.send_error(400); return
-        if action not in UPDATE_ACTIONS and f.get("confirmed")!=["yes"]: self.send_error(403); return
+        if action not in ("publish","force-publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS: self.send_error(400); return
+        if action not in UPDATE_ACTIONS and action!="force-publish" and f.get("confirmed")!=["yes"]: self.send_error(403); return
+        if action=="force-publish" and direct_status()!="queue":
+            self.send_error(409,"End Direct FTP or resolve recovery before syncing"); return
         if not lock.acquire(False): self.send_error(409,"Operation running"); return
         if action in UPDATE_ACTIONS: update_notice="Submitting "+action+" request…"
+        elif action=="force-publish": recent="DANGER: Forced sync requested without safe-eject confirmation."
         else: recent="Starting "+action
         threading.Thread(target=worker,args=(action,),daemon=True).start()
         if action in UPDATE_ACTIONS and self.headers.get("Accept")=="application/json":
