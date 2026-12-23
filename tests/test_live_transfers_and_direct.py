@@ -396,5 +396,94 @@ class IdleReturnTests(unittest.TestCase):
             path.write_text("header\n 0: 00000000:0015 00000000:0000 0A rest\n 1: 00000000:0015 00000000:0000 06 rest\n 2: 00000000:0015 00000000:0000 01 rest\n 3: 00000000:C350 00000000:0000 01 rest\n")
             self.assertEqual(bridge.ftp_sockets(path),(1,1))
 
+
+class BrowserUploadTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        self.io=io
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)
+        self.stage=self.root/"incoming"
+        self.stage.mkdir()
+        self.guard=self.root/"controller.lock"
+        patches=patch.multiple(web,STAGE=self.stage,CONTROLLER_LOCK=self.guard,UPLOAD_RESERVE=0)
+        patches.start()
+        self.addCleanup(patches.stop)
+        self.server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
+        t=threading.Thread(target=self.server.serve_forever,daemon=True);t.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self,name="demo.adf",data=b"ADF data",**kwargs):
+        import urllib.parse
+        headers={"Host":"127.0.0.1:8080","Content-Type":"application/octet-stream",
+                 "X-AmigaBridge-Token":web.TOKEN,"X-Upload-Name":urllib.parse.quote(name,safe="")}
+        headers.update(kwargs)
+        conn=http.client.HTTPConnection("127.0.0.1",self.server.server_port,timeout=5)
+        try:
+            conn.request("POST","/upload",data,headers)
+            response=conn.getresponse()
+            return response.status,json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_completed_file_atomically_queued_and_empty_file(self):
+        code,body=self.request("Ami démo.adf",b"data"*100000)
+        self.assertEqual(code,201)
+        self.assertTrue(body["queued"])
+        self.assertEqual((self.stage/"Ami démo.adf").read_bytes(),b"data"*100000)
+        self.assertEqual(self.request("empty.info",b"")[0],201)
+        self.assertEqual((self.stage/"empty.info").stat().st_size,0)
+        self.assertEqual(list((self.root/".web-uploads").iterdir()),[])
+
+    def test_unauthorized_invalid_and_duplicate_names(self):
+        self.assertEqual(self.request(**{"X-AmigaBridge-Token":"wrong"})[0],403)
+        self.assertEqual(self.request(Host="evil.invalid")[0],403)
+        self.assertEqual(self.request(**{"Content-Type":"text/plain"})[0],400)
+        for name in ("../escape","a/b","a\\b","CON.txt","bad.", "a\x00b","", "x"*256):
+            with self.subTest(name=name):
+                self.assertEqual(self.request(name)[0],400)
+        self.assertEqual(list(self.stage.iterdir()),[])
+        (self.stage/"DEMO.ADF").write_bytes(b"existing")
+        self.assertEqual(self.request()[0],409)
+        self.assertEqual((self.stage/"DEMO.ADF").read_bytes(),b"existing")
+
+    def test_controller_lock_and_no_overwrite_symlink(self):
+        self.guard.touch()
+        with self.guard.open("a") as f:
+            web.fcntl.flock(f,web.fcntl.LOCK_EX|web.fcntl.LOCK_NB)
+            self.assertEqual(self.request()[0],409)
+        target=self.root/"saved.adf"
+        target.write_bytes(b"Amiga save")
+        (self.stage/"demo.adf").symlink_to(target)
+        self.assertEqual(self.request()[0],409)
+        self.assertEqual(target.read_bytes(),b"Amiga save")
+
+    def test_interrupted_upload_never_enters_queue_and_stale_partial_cleaned(self):
+        with self.assertRaisesRegex(web.UploadError,"interrupted"):
+            web.receive_upload(self.io.BytesIO(b"short"),"demo.adf",10)
+        self.assertEqual(list(self.stage.iterdir()),[])
+        private=self.root/".web-uploads"
+        self.assertEqual(list(private.iterdir()),[])
+        (private/"upload-crash.part").write_bytes(b"unfinished")
+        self.assertEqual(self.request()[0],201)
+        self.assertEqual(list(private.iterdir()),[])
+        self.assertEqual((self.stage/"demo.adf").read_bytes(),b"ADF data")
+
+    def test_disk_reserve_and_file_size(self):
+        with patch.object(web.os,"fstatvfs",return_value=Mock(f_bavail=1,f_frsize=1)):
+            self.assertEqual(self.request()[0],507)
+        self.assertEqual(self.request(**{"Content-Length":str(2**32)})[0],413)
+        self.assertEqual(list(self.stage.iterdir()),[])
+
+    def test_untrusted_private_directory_is_rejected(self):
+        outside=self.root/"other"
+        outside.mkdir()
+        (self.root/".web-uploads").symlink_to(outside,target_is_directory=True)
+        self.assertEqual(self.request()[0],503)
+        self.assertEqual(list(self.stage.iterdir()),[])
+        self.assertEqual(list(outside.iterdir()),[])
+
 if __name__=="__main__":
     unittest.main()
