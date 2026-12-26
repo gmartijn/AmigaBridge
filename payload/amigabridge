@@ -207,6 +207,16 @@ def direct_repair(skip_backup=False):
     state=subprocess.run(["systemctl","is-active",FTP],capture_output=True,text=True).stdout.strip()
     if state in ("active","activating","reloading","deactivating"):
         run("systemctl","stop",FTP)
+    backup=repair_offline_image(skip_backup)
+    # direct_end performs a new read-only check, clears the interlock only
+    # on success, and restores USB and normal FTP.
+    direct_end()
+    log_recovery_complete(backup)
+
+def repair_offline_image(skip_backup=False,progress=None):
+    """Repair metadata only with the controller lock held and an offline image."""
+    if gadget_owns_image() or DIRECT_MOUNT.is_mount() or MOUNT.is_mount() or direct_device() is not None:
+        raise RuntimeError("Image is still in use; never repair a mounted or exported disk.")
     backup=None
     if skip_backup:
         log("WARNING: Backup skipped at your explicit request. FAT32 repair can change or truncate damaged files; no new recovery copy will be saved.")
@@ -220,6 +230,7 @@ def direct_repair(skip_backup=False):
         partial=directory/"amiga.img.incomplete"
         backup=directory/"amiga.img"
         log(f"Backing up the offline image to {backup} (this may take several minutes)...")
+        if progress: progress.phase("backing-up","Backing up the offline image; this may take several minutes")
         try:
             run("cp","--sparse=always","--reflink=auto","--",IMAGE,partial)
             if partial.stat().st_size!=size.st_size:
@@ -237,6 +248,7 @@ def direct_repair(skip_backup=False):
         # dosfstools may return 1 even after repairing recoverable errors.
         # Neither that status nor a successful repair is proof of consistency.
         log("Repairing FAT32 metadata and salvaging recoverable lost chains...")
+        if progress: progress.phase("repairing","Repairing FAT32 metadata; keep the Pi powered and USB disconnected")
         result=subprocess.run(["fsck.vfat","-a","-V",dev])
         if result.returncode not in (0,1):
             raise RuntimeError(f"FAT32 repair failed (exit {result.returncode}); "+(f"backup preserved at {backup}." if backup is not None else "no new backup was created."))
@@ -245,10 +257,33 @@ def direct_repair(skip_backup=False):
         run("losetup","-d",dev)
     if direct_device() is not None:
         raise RuntimeError("Repair loop device still associated; keep USB disconnected.")
-    # direct_end performs a new read-only check, clears the interlock only
-    # on success, and restores USB and normal FTP.
-    direct_end()
+    return backup
+
+def log_recovery_complete(backup):
     log(f"Recovery complete. Keep the pre-repair backup at {backup}." if backup is not None else "Recovery complete (backup was explicitly skipped).")
+
+def repair(skip_backup=False):
+    """Explicit queued-mode recovery; keep the publish interlock until a verified sync."""
+    if direct_active():
+        raise RuntimeError("Direct FTP recovery is active; use direct-end then direct-repair instead.")
+    if not DIRTY.exists() or not IMAGE.is_file():
+        raise RuntimeError("Queued USB recovery is not available for this image state.")
+    if gadget_owns_image() or DIRECT_MOUNT.is_mount() or MOUNT.is_mount() or direct_device() is not None:
+        raise RuntimeError("Image is still in use. Never repair a mounted or exported disk.")
+    progress=PublishProgress()
+    try:
+        progress.phase("repairing","Preparing offline FAT32 recovery")
+        backup=repair_offline_image(skip_backup,progress)
+    except Exception as exc:
+        progress.phase("failed",str(exc))
+        raise
+    # The persistent publish-incomplete marker is deliberately not removed.
+    # Retry normal sync, including fresh read-only checks before and after
+    # copying. If either fails, no USB attachment or queue archive occurs.
+    log("Repair pass finished. Retrying normal sync and FAT32 verification...")
+    publish()
+    log_recovery_complete(backup)
+
 
 def direct_record():
     try:
@@ -604,6 +639,10 @@ def restore_writers(paused):
             run("systemctl","start","--no-block",unit)
         except subprocess.CalledProcessError:
             log(f"WARNING: Could not queue restart of {unit}; check systemctl status.")
+def check_publish_disk(dev):
+    if subprocess.run(["fsck.vfat","-n",dev]).returncode != 0:
+        raise RuntimeError("FAT32 check failed. USB stays disconnected; run sudo amigabridge repair for offline backup and repair, then a verified sync.")
+
 def publish():
     if direct_active():
         raise RuntimeError("Direct FTP owns the USB image; exit Direct FTP mode before publishing.")
@@ -629,8 +668,7 @@ def publish():
             # NEVER reformat an existing drive: it may contain THEA1200 saves.
             progress.phase("checking","Checking FAT32 filesystem (read-only)")
             log("Checking virtual FAT32 drive (read-only)...")
-            if subprocess.run(["fsck.vfat","-n",dev]).returncode != 0:
-                raise RuntimeError("FAT32 check failed. USB stays disconnected; preserve the image and repair only after backup.")
+            check_publish_disk(dev)
             progress.phase("copying","Copying the incoming queue to USB")
             log("Publishing queued files...")
             run("mount","-t","vfat","-o","utf8,umask=077",dev,MOUNT)
@@ -649,7 +687,7 @@ def publish():
                 run("sync")
             finally:
                 run("umount",MOUNT)
-            run("fsck.vfat","-n",dev)
+            check_publish_disk(dev)
         finally:
             run("losetup","-d",dev)
         # Only dequeue after the FAT filesystem is successfully unmounted and checked.
@@ -682,12 +720,12 @@ def status():
     print("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-repair","direct-watch"])
+    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-repair","repair","direct-watch"])
     parser.add_argument("--session",default="")
-    parser.add_argument("--skip-backup",action="store_true",help="direct-repair only: repair without a new backup (risk of permanent file loss)")
+    parser.add_argument("--skip-backup",action="store_true",help="repair or direct-repair only: repair without a new backup (risk of permanent file loss)")
     args=parser.parse_args()
     arg=args.command
-    if args.skip_backup and arg!="direct-repair": parser.error("--skip-backup is only valid with direct-repair")
+    if args.skip_backup and arg not in ("repair","direct-repair"): parser.error("--skip-backup is only valid with repair or direct-repair")
     if os.geteuid()!=0: sys.exit("Run using sudo.")
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
     if arg=="status": status(); return
@@ -705,6 +743,7 @@ def main():
         elif arg=="direct-start-manual": direct_start(auto_return=False)
         elif arg=="direct-end": direct_end()
         elif arg=="direct-repair": direct_repair(skip_backup=args.skip_backup)
+        elif arg=="repair": repair(skip_backup=args.skip_backup)
         elif arg=="disconnect":
             if direct_active(): raise RuntimeError("Exit Direct FTP mode instead.")
             detach()
