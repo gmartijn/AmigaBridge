@@ -205,6 +205,7 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('button[value=direct-end]').is_visible()
       assert not page.locator('button[value=direct-start]').is_visible()
       assert not page.locator('#force-publish').is_visible()
+      assert not page.locator('#repair-form').is_visible()
       assert '43s' in page.locator('#transfer-content').inner_text()
       page.locator('a[href="#transfers"]').click()
       expect(page).to_have_url(re.compile(r'#transfers$'))
@@ -217,8 +218,60 @@ with patch.object(Path,'read_text',read_text):
       assert page.locator('button[value=publish]').is_disabled()
       assert page.locator('#force-publish').is_disabled()
       assert page.locator('button[value=update]').is_disabled()
+      # Simulate the queued recovery marker appearing in a live status update.
+      # Never run actual storage mutations in the preview server.
+      failed={"phase":"failed","message":"FAT32 check failed. USB stays disconnected"}
+      def recovery_demo(busy,phase):
+        result=demo('queue',busy,'192.168.1.146',phase)
+        result["usb"]=result["usb"].replace("connected (writable)","disconnected").replace("Image: ready","Image: incomplete; publish required")
+        return {**result,"repair":{"required":True,"available":True}}
+      snap=recovery_demo(False,failed)
+      expect(page.locator("#repair-form")).to_be_visible(timeout=12000)
+      expect(page.locator("#repair-backup")).to_be_enabled()
+      expect(page.locator("#repair-no-backup")).to_be_disabled()
+      page.locator("#usb").screenshot(path=str(out/'AmigaBridge_FAT32_recovery.png'))
+      repairs=[]
+      def simulate_repair(route):
+        global snap
+        if route.request.method!="POST":
+          route.continue_()
+          return
+        fields=urllib.parse.parse_qs(route.request.post_data or "")
+        assert fields.get("token")==[web.TOKEN]
+        assert fields.get("repair_confirmed")==["yes"]
+        action=fields.get("action")
+        assert action in (["repair"],["repair-skip-backup"])
+        if action==["repair-skip-backup"]:
+          assert fields.get("skip_backup_confirmed")==["yes"]
+        repairs.append(action[0])
+        snap=recovery_demo(True,{"phase":"backing-up" if action==["repair"] else "repairing","message":"Working offline"})
+        route.fulfill(status=303,headers={"Location":url},body="")
+      page.route(url,simulate_repair)
+      page.locator("#repair-backup").click()
+      assert not repairs
+      page.locator("#repair-confirmed").check()
+      # With the risk acknowledgement set, the backup-first button still
+      # submits the backup-first action.
+      page.locator("#skip-backup-confirmed").check()
+      expect(page.locator("#repair-no-backup")).to_be_enabled()
+      page.locator("#repair-backup").click()
+      expect(page.locator("#repair-backup")).to_be_disabled(timeout=12000)
+      expect(page.locator("#transfer-content")).to_contain_text("Backing up image")
+      assert repairs==["repair"]
+      snap=recovery_demo(False,failed)
+      expect(page.locator("#repair-backup")).to_be_enabled(timeout=12000)
+      expect(page.locator("#repair-no-backup")).to_be_disabled()
+      page.locator("#repair-confirmed").check()
+      page.locator("#skip-backup-confirmed").check()
+      page.locator("#repair-no-backup").click()
+      expect(page.locator("#repair-backup")).to_be_disabled(timeout=12000)
+      expect(page.locator("#transfer-content")).to_contain_text("Repairing FAT32")
+      assert repairs==["repair","repair-skip-backup"]
+      snap=demo('queue',False,'192.168.1.147',state)
+      expect(page.locator("#repair-form")).to_be_hidden(timeout=12000)
+      page.unroute(url,simulate_repair)
       assert not errors,errors
-      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, active and inter-file upload cancellation, upload retry, one-click forced sync and normal checkbox validation, no JS errors.')
+      print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, active and inter-file upload cancellation, upload retry, one-click forced sync, normal checkbox validation, backup-first and explicitly acknowledged no-backup repair, no JS errors.')
       browser.close()
   finally:
     server.shutdown();server.server_close()
