@@ -335,7 +335,18 @@ files are retained. The `publish-incomplete` marker intentionally prevents
 reattachment. Do not delete it or reformat the image.
 
 Finish all transfers, keep USB disconnected and power connected, and update
-AmigaBridge using **Check & install now**. Then connect by SSH and run:
+AmigaBridge using **Check & install now**. In the **USB management** window,
+the **FAT32 recovery** section appears when the queued image is marked
+incomplete. Confirm that transfers are finished and USB is disconnected,
+then click **Repair FAT32 (with backup)**. If you have a separate backup
+and explicitly accept the risk of permanent file loss, tick the additional
+risk checkbox and click **DANGER: Repair without backup**.
+Both actions use the same offline controller checks and verified sync;
+the Transfers window reports progress without further page reloads.
+The controls are unavailable while the image is exported/mounted,
+another operation is running, or Direct FTP is active.
+
+Alternatively, connect by SSH and run:
 
 ```sh
 sudo amigabridge status
