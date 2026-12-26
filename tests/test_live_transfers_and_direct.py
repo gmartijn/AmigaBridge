@@ -197,10 +197,93 @@ class DirectTests(unittest.TestCase):
         self.assertTrue(self.marker.exists())
         self.assertEqual(next(self.root.glob("fat32-recovery-*/amiga.img")).read_bytes(),b"test")
 
+
+    def test_queued_repair_backs_up_before_writes_and_retries_sync(self):
+        bridge.DIRTY.touch()
+        events=[]
+        def execute(*args,**kwargs):
+            events.append(args)
+            if args[0]=="cp":
+                pathlib.Path(args[-1]).write_bytes(self.image.read_bytes())
+            return subprocess.CompletedProcess(args,0,"","")
+        def fsck(args,**kwargs):
+            self.assertEqual(args,["fsck.vfat","-a","-V","/dev/loop7"])
+            self.assertTrue(bridge.DIRTY.exists())
+            self.assertEqual(next(self.root.glob("fat32-recovery-*/amiga.img")).read_bytes(),b"test")
+            events.append(tuple(args))
+            return subprocess.CompletedProcess(args,1)
+        def publish():
+            self.assertTrue(bridge.DIRTY.exists())
+            events.append(("publish",))
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"PROGRESS",self.root/"progress.json"),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run",side_effect=execute),patch.object(bridge.subprocess,"run",side_effect=fsck),patch.object(bridge,"publish",side_effect=publish):
+            bridge.repair()
+        self.assertLess(events.index(("fsck.vfat","-a","-V","/dev/loop7")),events.index(("losetup","-d","/dev/loop7")))
+        self.assertLess(events.index(("losetup","-d","/dev/loop7")),events.index(("publish",)))
+
+    def test_queued_repair_refuses_direct_busy_and_missing_marker(self):
+        with patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"repair_offline_image") as repair:
+            with self.assertRaisesRegex(RuntimeError,"not available"):
+                bridge.repair()
+            bridge.DIRTY.touch()
+            self.marker.touch()
+            with self.assertRaisesRegex(RuntimeError,"Direct FTP"):
+                bridge.repair()
+            self.marker.unlink()
+            with patch.object(bridge,"gadget_owns_image",return_value=True):
+                with self.assertRaisesRegex(RuntimeError,"still in use"):
+                    bridge.repair()
+            with patch.object(bridge,"direct_device",return_value="/dev/loop7"):
+                with self.assertRaisesRegex(RuntimeError,"still in use"):
+                    bridge.repair()
+            repair.assert_not_called()
+
+    def test_queued_repair_failure_preserves_interlock_and_does_not_publish(self):
+        bridge.DIRTY.touch()
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"PROGRESS",self.root/"progress.json"),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run") as run,patch.object(bridge.subprocess,"run",return_value=subprocess.CompletedProcess([],2)),patch.object(bridge,"publish") as publish:
+            with self.assertRaisesRegex(RuntimeError,"FAT32 repair failed"):
+                bridge.repair(skip_backup=True)
+            run.assert_called_with("losetup","-d","/dev/loop7")
+            self.assertFalse(any(c.args[0]=="cp" for c in run.call_args_list))
+            publish.assert_not_called()
+        self.assertTrue(bridge.DIRTY.exists())
+        self.assertEqual(json.loads((self.root/"progress.json").read_text())["phase"],"failed")
+
+    def test_queued_repair_backup_failure_never_repairs(self):
+        bridge.DIRTY.touch()
+        with patch.object(bridge,"DATA",self.root),patch.object(bridge,"PROGRESS",self.root/"progress.json"),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"run",side_effect=subprocess.CalledProcessError(1,"cp")),patch.object(bridge,"loop") as loop,patch.object(bridge,"publish") as publish:
+            with self.assertRaisesRegex(RuntimeError,"Backup not completed"):
+                bridge.repair()
+            loop.assert_not_called()
+            publish.assert_not_called()
+        self.assertTrue(bridge.DIRTY.exists())
+
+    def test_publish_checks_before_and_after_copying_and_retains_queue(self):
+        stage=self.root/"incoming"
+        stage.mkdir()
+        (stage/"game.adf").write_bytes(b"disk")
+        mount=self.root/"publish-mount"
+        for checks in ([1],[0,1]):
+            with self.subTest(checks=checks),patch.object(bridge,"STAGE",stage),patch.object(bridge,"MOUNT",mount),patch.object(bridge,"PROGRESS",self.root/"progress.json"),patch.object(bridge,"pause_writers"),patch.object(bridge,"restore_writers"),patch.object(bridge,"preflight",return_value=(1,4)),patch.object(bridge,"detach"),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"run") as run,patch.object(bridge.subprocess,"run",side_effect=[subprocess.CompletedProcess([],n) for n in checks]),patch.object(bridge,"copy_one",return_value=True) as copy,patch.object(bridge,"archive") as archive,patch.object(bridge,"attach") as attach:
+                with self.assertRaisesRegex(RuntimeError,"FAT32 check failed.*sudo amigabridge repair"):
+                    bridge.publish()
+                attach.assert_not_called()
+                archive.assert_not_called()
+                self.assertEqual(copy.call_count,0 if len(checks)==1 else 1)
+                run.assert_called_with("losetup","-d","/dev/loop7")
+                self.assertTrue(bridge.DIRTY.exists())
+                self.assertEqual((stage/"game.adf").read_bytes(),b"disk")
+
     def test_recovery_panel_explains_safe_repair(self):
         html=web.direct_panel("recovery")
         self.assertIn("sudo amigabridge direct-repair",html)
         self.assertIn("backup",html)
+        queue={"count":0,"bytes":0,"open":0,"rows":[],"truncated":False}
+        html=web.transfer_panel(queue,{"phase":"failed","message":"FAT32 check failed. USB stays disconnected; preserve the image and repair only after backup."})
+        self.assertIn("sudo amigabridge repair",html)
+        self.assertIn("Do not remove the recovery marker",html)
+        for phase in ("backing-up","repairing"):
+            self.assertIn(phase,web.ACTIVE_PHASES)
+            self.assertIn("Synchronization in progress",web.transfer_panel(queue,{"phase":phase,"message":"Working"}))
 
     def test_boot_recovers_before_publishing(self):
         self.marker.touch()
