@@ -100,6 +100,8 @@ GADGET=Path("/sys/kernel/config/usb_gadget/amigabridge")
 DIRECT=DATA/"direct-ftp"
 IDLE_STATUS=Path("/run/amigabridge-direct-idle.json")
 DIRECT_MOUNT=Path("/srv/amigabridge-direct/usb")
+PUBLISH_MOUNT=Path("/run/amigabridge-mount")
+REPAIR_ACTIONS={"repair","repair-skip-backup"}
 FTP_USERS=Path("/etc/amigabridge/ftp-users")
 MAX_SCAN=4000
 MAX_ROWS=50
@@ -292,7 +294,7 @@ def transfer_panel(queue,state):
         if phase in ("archiving","reconnecting","complete","failed","interrupted"):
             sync+=f'<p class="note">Copied: {state.get("copied_files",0)} • Already present: {state.get("skipped_files",0)} • Archived: {state.get("archived_files",0)}</p>'
         if phase=="failed" and ("FAT32 check failed" in str(state.get("message","")) or "fsck.vfat" in str(state.get("message",""))):
-            sync+='<p class="note"><strong>Queued USB recovery:</strong> Keep USB disconnected and finish all transfers. Over SSH, run <code>sudo amigabridge repair</code> to back up the offline image, repair it and retry verified sync. Do not remove the recovery marker or force USB online. Direct FTP recovery uses its separate <code>direct-repair</code> command.</p>'
+            sync+='<p class="note"><strong>Queued USB recovery:</strong> Keep USB disconnected and finish all transfers. Use <strong>Repair FAT32 (with backup)</strong> in USB management, or run <code>sudo amigabridge repair</code> over SSH, to back up the offline image, repair it and retry verified sync. Do not remove the recovery marker or force USB online. Direct FTP recovery uses its separate <code>direct-repair</code> command.</p>'
         if state.get("updated"):
             sync+=f'<p class="note">Last sync update: {time.strftime("%H:%M:%S UTC",time.gmtime(state["updated"]))}</p>'
     else:
@@ -347,6 +349,40 @@ def status_rows(status):
         rows.append(f'<dt>{safe(label)}</dt><dd class="{tone}">{safe(value)}</dd>')
     return "".join(rows)
 
+def repair_availability(mode=None):
+    """Cheap dashboard eligibility check; the controller revalidates ownership under its lock."""
+    if mode is None:
+        mode=direct_status()
+    required=(mode=="queue" and (DATA/"publish-incomplete").is_file() and (DATA/"amiga.img").is_file())
+    available=False
+    if required:
+        try:
+            exported=any(path.exists() and path.read_text().strip() for path in
+                         (GADGET/"UDC",GADGET/"functions/mass_storage.usb0/lun.0/file"))
+            available=not exported and not PUBLISH_MOUNT.is_mount() and not DIRECT_MOUNT.is_mount()
+        except OSError:
+            pass
+    return {"required":required,"available":available}
+
+def repair_panel(snapshot):
+    recovery=snapshot.get("repair",{})
+    required=recovery.get("required") is True
+    available=recovery.get("available") is True
+    busy=snapshot["busy"]
+    disabled="disabled" if busy or not available else ""
+    readiness="Wait for the current operation to finish." if busy else "Ready for offline repair." if available else "USB must be disconnected and the image unmounted."
+    return f"""<form id="repair-form" method="post" {"hidden" if not required else ""} data-available="{"yes" if available else "no"}" data-busy="{"yes" if busy else "no"}">
+<h3>FAT32 recovery</h3>
+<p class="note">The image is marked incomplete. If a FAT32 check failed, repair the offline image and retry verified sync. Repair can alter or truncate damaged files.</p>
+<p id="repair-readiness" class="note" role="status">{readiness}</p>
+<input type="hidden" name="token" value="{TOKEN}">
+<label class="confirmation"><input type="checkbox" name="repair_confirmed" id="repair-confirmed" value="yes" required><span>Transfers finished, USB disconnected and power will remain connected.</span></label>
+<button id="repair-backup" class="primary repair-button" name="action" value="repair" {disabled}>Repair FAT32 (with backup)</button>
+<p class="note">Creates a separate pre-repair image. This can take several minutes or longer; watch Transfers for progress.</p>
+<label class="confirmation"><input type="checkbox" name="skip_backup_confirmed" id="skip-backup-confirmed" value="yes"><span>I accept possible permanent file loss without a new backup.</span></label>
+<button id="repair-no-backup" class="danger repair-button" name="action" value="repair-skip-backup" disabled>DANGER: Repair without backup</button>
+</form>"""
+
 def live_snapshot():
     queue=queue_snapshot()
     state=progress_state()
@@ -354,7 +390,8 @@ def live_snapshot():
     idle=idle_state()
     busy=lock.locked() or state.get("phase") in ACTIVE_PHASES or (mode!="queue" and idle.get("phase")=="returning")
     return {"html":direct_panel(mode,idle)+transfer_panel(queue,state),"busy":busy,"usb":usb_status(queue,mode),
-            "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file(),"lan_ip":wifi_ip(),"ftp_active":ftp_state()}
+            "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file(),"lan_ip":wifi_ip(),"ftp_active":ftp_state(),
+            "repair":repair_availability(mode)}
 
 WORKBENCH_CSS="""
 :root {
@@ -454,7 +491,9 @@ button:disabled { color: #70797d; cursor: not-allowed; }
 button[hidden] { display: none; }
 button.primary { background: #e9bd73; }
 button.primary:hover:not(:disabled) { background: #f3d9a2; }
-#force-sync-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #aeb9bd; }
+#force-sync-form, #repair-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #aeb9bd; }
+#repair-form h3 { margin-top: 0; }
+#repair-form .repair-button { width: 100%; }
 #force-sync-warning { color: var(--danger); font-size: 12px; margin: 0 0 8px; }
 button.danger { width: 100%; background: #8e2b26; color: #fffef5; border-color: #5c1f1b;
   box-shadow: inset 2px 2px #c46b61, inset -2px -2px #571c19; }
@@ -547,6 +586,19 @@ POLL_SCRIPT="""<script nonce="{nonce}">
 (function() {{
   const panel=document.getElementById('transfer-content');
   const note=document.getElementById('transfer-refresh');
+  const repair=document.getElementById('repair-form'), skip=document.getElementById('skip-backup-confirmed');
+  const repairBackup=document.getElementById('repair-backup'), repairSkip=document.getElementById('repair-no-backup');
+  const readiness=document.getElementById('repair-readiness');
+  function repairControls() {{
+    const uploading=document.getElementById('upload-form').dataset.uploading==='yes';
+    const available=!repair.hidden && repair.dataset.available==='yes';
+    const busy=repair.dataset.busy==='yes' || uploading;
+    repairBackup.disabled=!available || busy;
+    repairSkip.disabled=!available || busy || !skip.checked;
+    readiness.textContent=busy?'Wait for the current operation to finish.':available?'Ready for offline repair.':'USB must be disconnected and the image unmounted.';
+  }}
+  skip.addEventListener('change',repairControls);
+  repairControls();
   async function poll() {{
     if (!document.hidden) {{
       try {{
@@ -571,6 +623,14 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         document.getElementById('activity-state').textContent=snapshot.busy?'Operation running':'Idle';
         document.getElementById('activity-log').textContent=snapshot.activity;
         document.getElementById('force-sync-form').hidden=snapshot.mode!=='queue';
+        repair.hidden=snapshot.mode!=='queue' || snapshot.repair?.required!==true;
+        repair.dataset.available=snapshot.repair?.available===true?'yes':'no';
+        repair.dataset.busy=snapshot.busy?'yes':'no';
+        if(repair.hidden) {{
+          document.getElementById('repair-confirmed').checked=false;
+          skip.checked=false;
+        }}
+        repairControls();
         document.querySelectorAll('#usb button[data-operation]').forEach(button=>{{
           const mode=button.dataset.mode;
           const matches=!mode || (mode==='direct' ? snapshot.mode!=='queue' : snapshot.mode==='queue');
@@ -581,6 +641,9 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         note.textContent='Updated automatically every 5 seconds';
       }} catch (error) {{
         note.textContent='Live refresh unavailable; retrying…';
+        repair.dataset.available='no';
+        repairControls();
+        readiness.textContent='Recovery status unavailable; retrying…';
       }}
     }}
     setTimeout(poll,5000);
@@ -665,6 +728,8 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
     uploading=true; cancelRequested=false; form.dataset.uploading='yes';
     choose.disabled=true; cancel.disabled=false; list.replaceChildren(); progress.hidden=false;
     document.getElementById('force-publish').disabled=true;
+    document.getElementById('repair-backup').disabled=true;
+    document.getElementById('repair-no-backup').disabled=true;
     let good=0, attempted=0, uncertain=false;
     try {{
       for(let index=0;index<files.length && !cancelRequested;index++) {{
@@ -873,8 +938,12 @@ def worker(command):
     updating=command in UPDATE_ACTIONS
     forced=command=="force-publish"
     controller_command="publish" if forced else command
+    repairing=command in REPAIR_ACTIONS
+    args=([CMD,"repair"]+(["--skip-backup"] if command=="repair-skip-backup" else [])) if repairing else UPDATE_ACTIONS.get(command,[CMD,controller_command])
     try:
-        result=subprocess.run(UPDATE_ACTIONS.get(command,[CMD,controller_command]),capture_output=True,text=True,timeout=3600)
+        # A large offline backup may take hours on a Pi Zero. Never kill a
+        # repair or its backup merely because the normal web timeout elapsed.
+        result=subprocess.run(args,capture_output=True,text=True,timeout=None if repairing else 3600)
         if updating:
             if result.returncode:
                 update_notice="Update command failed: "+(result.stderr or result.stdout or "Check the service journal.")[-1000:]
@@ -882,7 +951,8 @@ def worker(command):
             elif command=="enable-update": update_notice="Automatic update timer enabled."
             else: update_notice="Automatic update timer disabled."
         else:
-            recent=("Forced sync (no safe-eject confirmation). " if forced else "")+("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
+            prefix=("Forced sync (no safe-eject confirmation). " if forced else "FAT32 repair (backup first). " if command=="repair" else "FAT32 repair (no new backup). " if repairing else "")
+            recent=prefix+("Completed." if result.returncode==0 else "Operation failed.")+"\n"+result.stdout[-3000:]+result.stderr[-3000:]
     except Exception as e:
         if updating: update_notice="Update command failed: "+str(e)[:1000]
         else: recent=str(e)
@@ -944,6 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
 <form id="force-sync-form" method="post" {"hidden" if snapshot["mode"]!="queue" else ""}><input type="hidden" name="token" value="{TOKEN}">
 <p id="force-sync-warning"><strong>DANGER:</strong> Skips the safe-eject confirmation. Disconnecting USB while THEA1200 is writing can corrupt files or lose saves. Finish uploads and Amiga writes first.</p>
 <button id="force-publish" class="danger" data-operation data-mode="queue" name="action" value="force-publish" aria-describedby="force-sync-warning" {"disabled" if busy or snapshot["mode"]!="queue" else ""}>DANGER: Force sync &amp; reconnect</button></form>
+{repair_panel(snapshot)}
 <details><summary>About queued and Direct FTP modes</summary><p>Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Auto return reconnects after 60 seconds with no FTP traffic or clients. Manual return is useful for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p></details>
 </div></section>
 </div>
@@ -1020,13 +1091,19 @@ class Handler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(f.get("token",[""])[0],TOKEN):
             self.send_error(403); return
         action=f.get("action",[""])[0]
-        if action not in ("publish","force-publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS: self.send_error(400); return
-        if action not in UPDATE_ACTIONS and action!="force-publish" and f.get("confirmed")!=["yes"]: self.send_error(403); return
+        if action not in ("publish","force-publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS and action not in REPAIR_ACTIONS: self.send_error(400); return
+        if action in REPAIR_ACTIONS:
+            if f.get("repair_confirmed")!=["yes"] or (action=="repair-skip-backup" and f.get("skip_backup_confirmed")!=["yes"]):
+                self.send_error(403,"Explicit repair confirmation required"); return
+            if not repair_availability()["available"] or progress_state().get("phase") in ACTIVE_PHASES:
+                self.send_error(409,"Offline queued-mode recovery is not available or another operation is running"); return
+        elif action not in UPDATE_ACTIONS and action!="force-publish" and f.get("confirmed")!=["yes"]: self.send_error(403); return
         if action=="force-publish" and direct_status()!="queue":
             self.send_error(409,"End Direct FTP or resolve recovery before syncing"); return
         if not lock.acquire(False): self.send_error(409,"Operation running"); return
         if action in UPDATE_ACTIONS: update_notice="Submitting "+action+" request…"
         elif action=="force-publish": recent="DANGER: Forced sync requested without safe-eject confirmation."
+        elif action in REPAIR_ACTIONS: recent="Starting offline FAT32 repair"+(" without a new backup." if action=="repair-skip-backup" else " (backup first).")
         else: recent="Starting "+action
         threading.Thread(target=worker,args=(action,),daemon=True).start()
         if action in UPDATE_ACTIONS and self.headers.get("Accept")=="application/json":
