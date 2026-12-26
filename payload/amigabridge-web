@@ -238,12 +238,23 @@ def idle_panel(state):
         text+=f' · <strong>{remaining}s</strong>'
     return text+'</p>'
 
-def direct_panel(mode,idle=None):
+def direct_marker():
+    try:
+        record=json.loads(DIRECT.read_text())
+        return record if isinstance(record,dict) else {}
+    except (OSError,ValueError):
+        return {}
+
+def manual_browse_available(mode,marker):
+    return mode=="direct" and marker.get("auto_return") is False and (marker.get("access")!="browse" or marker.get("ready") is True)
+
+def direct_panel(mode,idle=None,marker=None):
     idle=idle or {}
     if mode=="queue":
         return '<p class="note">FTP uploads go into the incoming queue in USB mode.</p>'+(idle_panel(idle) if idle.get("phase")=="returned" else "")
     if mode=="recovery":
         return (idle_panel(idle) if idle.get("phase")=="returning" else '<p class="failure"><strong>Direct FTP recovery required.</strong> USB stays disconnected until the disk is checked and Direct FTP is safely ended.</p><p class="note">If End Direct FTP reports a FAT32 check failure, use SSH and run <code>sudo amigabridge direct-repair</code> after finishing all transfers. This saves a separate backup before attempting repair and only reconnects after a clean check. Allow several minutes and keep power connected. If you have an existing backup or accept the risk of file loss, <code>sudo amigabridge direct-repair --skip-backup</code> skips the new copy; integrity checks still apply.</p>'+idle_panel(idle))
+    marker=marker or {}
     rows=""
     for name,writer in open_writers(DIRECT_MOUNT).items():
         try:
@@ -253,9 +264,11 @@ def direct_panel(mode,idle=None):
             continue
         rows+=f'<tr><td class="file-name">{safe(name)}</td><td>{size_text(st.st_size)}</td><td>Open for writing ({safe(writer)})</td></tr>'
     table=f'<div class="table-wrap"><table><thead><tr><th>Direct file</th><th>Size</th><th>Status</th></tr></thead><tbody>{rows}</tbody></table></div>' if rows else '<p class="note">No direct uploads currently observed.</p>'
+    if marker.get("access")=="browse":
+        return '<p class="running"><strong>Direct USB active:</strong> USB is disconnected. Browse Files or mount the USB SMB share; changes through SMB go straight to the FAT32 drive. Close SMB clients before ending direct access.</p>'+idle_panel(idle)+table
     return '<p class="running"><strong>Direct FTP active:</strong> USB is disconnected. Upload to /usb in your FTP client; changes go straight to the FAT32 drive.</p>'+idle_panel(idle)+table
 
-def usb_status(queue,mode="queue"):
+def usb_status(queue,mode="queue",marker=None):
     try:
         connected=bool((GADGET/"UDC").read_text().strip())
     except OSError:
@@ -263,6 +276,9 @@ def usb_status(queue,mode="queue"):
     image=("mounted for Direct FTP" if mode=="direct" else "Direct FTP recovery required" if mode=="recovery" else "incomplete; publish required" if (DATA/"publish-incomplete").exists()
            else "ready" if (DATA/"amiga.img").exists() else "not created")
     lines=["USB: "+("connected (writable)" if connected else "disconnected"),"Image: "+image,"Mode: "+{"queue":"USB / queued transfers","direct":"Direct FTP","recovery":"Direct FTP recovery required"}[mode]]
+    if mode=="direct" and (marker or {}).get("access")=="browse":
+        lines[1]="Image: mounted for Direct USB"
+        lines[2]="Mode: Direct USB (web/SMB)"
     try:
         lines.append("Virtual capacity: "+(DATA/"size-gib").read_text().strip()+" GiB")
     except OSError: pass
@@ -349,6 +365,41 @@ def status_rows(status):
         rows.append(f'<dt>{safe(label)}</dt><dd class="{tone}">{safe(value)}</dd>')
     return "".join(rows)
 
+def browse_directory(source,relative):
+    if source not in ("incoming","usb") or len(relative)>4096:
+        raise UploadError(400,"Invalid browser location.")
+    parts=relative.split("/") if relative else []
+    if any(not part or part in (".","..") or "\0" in part or "\\" in part for part in parts):
+        raise UploadError(400,"Invalid path.")
+    root=STAGE if source=="incoming" else DIRECT_MOUNT
+    with CONTROLLER_LOCK.open("a") as guard:
+        try: fcntl.flock(guard,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError: raise UploadError(409,"Storage operation in progress; try again when it finishes.")
+        if source=="usb":
+            # Validate the actual loop association, mount and gadget ownership.
+            result=subprocess.run([CMD,"browse-access"],capture_output=True,timeout=8)
+            if result.returncode!=0:
+                raise UploadError(409,"USB is not available for browsing. Start manual Direct USB mode first.")
+        directory=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for part in parts:
+                next_fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=directory)
+                os.close(directory);directory=next_fd
+            entries=[]
+            truncated=False
+            with os.scandir(directory) as scan:
+                for index,item in enumerate(scan):
+                    if index>=1000:
+                        truncated=True; break
+                    try: st=item.stat(follow_symlinks=False)
+                    except OSError: continue
+                    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)): continue
+                    entries.append({"name":item.name,"directory":stat.S_ISDIR(st.st_mode),"bytes":st.st_size})
+            entries.sort(key=lambda e:(not e["directory"],e["name"].casefold()))
+            return {"source":source,"path":relative,"entries":entries,"truncated":truncated}
+        finally:
+            os.close(directory)
+
 def repair_availability(mode=None):
     """Cheap dashboard eligibility check; the controller revalidates ownership under its lock."""
     if mode is None:
@@ -388,10 +439,12 @@ def live_snapshot():
     state=progress_state()
     mode=direct_status()
     idle=idle_state()
+    marker=direct_marker()
     busy=lock.locked() or state.get("phase") in ACTIVE_PHASES or (mode!="queue" and idle.get("phase")=="returning")
-    return {"html":direct_panel(mode,idle)+transfer_panel(queue,state),"busy":busy,"usb":usb_status(queue,mode),
+    return {"html":direct_panel(mode,idle,marker)+transfer_panel(queue,state),"busy":busy,"usb":usb_status(queue,mode,marker),
             "activity":recent,"mode":mode,"ftp_configured":FTP_USERS.is_file(),"lan_ip":wifi_ip(),"ftp_active":ftp_state(),
-            "repair":repair_availability(mode)}
+            "repair":repair_availability(mode),"browse_usb":manual_browse_available(mode,marker),
+            "smb_usb":mode=="direct" and marker.get("access")=="browse" and marker.get("ready") is True}
 
 WORKBENCH_CSS="""
 :root {
@@ -494,6 +547,10 @@ button.primary:hover:not(:disabled) { background: #f3d9a2; }
 #force-sync-form, #repair-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #aeb9bd; }
 #repair-form h3 { margin-top: 0; }
 #repair-form .repair-button { width: 100%; }
+.file-browser-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.file-browser-controls button[aria-pressed="true"] { background: #e9bd73; }
+#browse-rows button { min-height: 28px; padding: 4px 8px; text-align: left; }
+#files .table-wrap { max-height: 360px; }
 #force-sync-warning { color: var(--danger); font-size: 12px; margin: 0 0 8px; }
 button.danger { width: 100%; background: #8e2b26; color: #fffef5; border-color: #5c1f1b;
   box-shadow: inset 2px 2px #c46b61, inset -2px -2px #571c19; }
@@ -568,7 +625,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 9px 0 0; font-size
   .drawer-icon { width: 43px; }
   .content-grid { grid-template-columns: minmax(0,1fr); gap: 17px; }
   .column { display: contents; }
-  #system { order: 0; } #transfers { order: 1; } #usb { order: 2; } #updates { order: 3; } #activity { order: 4; }
+  #system { order: 0; } #transfers { order: 1; } #files { order: 2; } #usb { order: 3; } #updates { order: 4; } #activity { order: 5; }
   .screenbar { padding: 8px 13px; flex-wrap: wrap; }
   .screen-sub { font-size: 11px; }
   .screen-info { gap: 8px; }
@@ -631,6 +688,7 @@ POLL_SCRIPT="""<script nonce="{nonce}">
           skip.checked=false;
         }}
         repairControls();
+        document.dispatchEvent(new CustomEvent('bridge-status',{{detail:snapshot}}));
         document.querySelectorAll('#usb button[data-operation]').forEach(button=>{{
           const mode=button.dataset.mode;
           const matches=!mode || (mode==='direct' ? snapshot.mode!=='queue' : snapshot.mode==='queue');
@@ -641,6 +699,7 @@ POLL_SCRIPT="""<script nonce="{nonce}">
         note.textContent='Updated automatically every 5 seconds';
       }} catch (error) {{
         note.textContent='Live refresh unavailable; retrying…';
+        document.dispatchEvent(new CustomEvent('bridge-status',{{detail:{{browse_usb:false,smb_usb:false}}}}));
         repair.dataset.available='no';
         repairControls();
         readiness.textContent='Recovery status unavailable; retrying…';
@@ -770,6 +829,64 @@ UPLOAD_SCRIPT="""<script nonce="{nonce}">
       }}
     }}
   }}
+}})();
+</script>"""
+
+BROWSE_SCRIPT="""<script nonce="{nonce}">
+(function() {{
+  const incoming=document.getElementById('browse-incoming'), usb=document.getElementById('browse-usb');
+  const status=document.getElementById('browse-status'), rows=document.getElementById('browse-rows');
+  const location=document.getElementById('browse-location'), up=document.getElementById('browse-up');
+  let source='incoming', path='', sequence=0;
+  function setMode(available,smb) {{
+    usb.disabled=!available;
+    document.getElementById('browse-smb-usb').hidden=!smb;
+    if(source==='usb' && !available) {{
+      sequence++; rows.replaceChildren(); status.textContent='USB is unavailable. Start manual Direct USB mode to browse.';
+      up.disabled=true;
+    }}
+  }}
+  function size(bytes) {{
+    if(bytes<1024) return bytes+' B';
+    if(bytes<1048576) return (bytes/1024).toFixed(1)+' KiB';
+    if(bytes<1073741824) return (bytes/1048576).toFixed(1)+' MiB';
+    return (bytes/1073741824).toFixed(1)+' GiB';
+  }}
+  async function load(nextSource,nextPath) {{
+    source=nextSource;path=nextPath;
+    incoming.setAttribute('aria-pressed',String(source==='incoming'));
+    usb.setAttribute('aria-pressed',String(source==='usb'));
+    location.textContent=(source==='incoming'?'Incoming SMB':'Direct USB')+' /'+path;
+    up.disabled=!path; rows.replaceChildren();
+    const id=++sequence;
+    status.textContent='Loading…';
+    try {{
+      const query=new URLSearchParams({{view:'browse',source,path}});
+      const response=await fetch('/?'+query.toString(),{{credentials:'same-origin',cache:'no-store'}});
+      const data=await response.json();
+      if(id!==sequence) return;
+      if(!response.ok) throw new Error(data.error||'Unable to browse this location.');
+      for(const entry of data.entries) {{
+        const tr=document.createElement('tr'), name=document.createElement('td'), type=document.createElement('td');
+        name.className='file-name';
+        if(entry.directory) {{
+          const button=document.createElement('button');button.type='button';button.textContent='▸ '+entry.name;
+          button.addEventListener('click',()=>load(source,path?path+'/'+entry.name:entry.name));
+          name.append(button);type.textContent='Folder';
+        }} else {{name.textContent=entry.name;type.textContent=size(entry.bytes);}}
+        tr.append(name,type);rows.append(tr);
+      }}
+      status.textContent=data.entries.length+' entries'+(data.truncated?' (first 1000 scanned)':'')+'.';
+    }} catch(error) {{
+      if(id===sequence) status.textContent=error.message;
+    }}
+  }}
+  incoming.addEventListener('click',()=>load('incoming',''));
+  usb.addEventListener('click',()=>load('usb',''));
+  up.addEventListener('click',()=>load(source,path.split('/').slice(0,-1).join('/')));
+  document.getElementById('browse-refresh').addEventListener('click',()=>load(source,path));
+  document.addEventListener('bridge-status',event=>setMode(event.detail.browse_usb===true,event.detail.smb_usb===true));
+  load('incoming','');
 }})();
 </script>"""
 
@@ -971,7 +1088,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode("utf-8","replace"))
     def do_GET(self):
-        if not self.valid_host() or self.path not in ("/","/?view=transfers","/?view=updates"): self.send_error(404); return
+        if not self.valid_host(): self.send_error(404); return
+        parsed=urllib.parse.urlsplit(self.path)
+        query=urllib.parse.parse_qs(parsed.query,keep_blank_values=True)
+        if parsed.path=="/" and query.get("view")==["browse"]:
+            try:
+                if set(query)-{"view","source","path"} or len(query.get("source",[]))!=1 or len(query.get("path",[""]))!=1:
+                    raise UploadError(400,"Invalid browser query.")
+                data=browse_directory(query["source"][0],query.get("path",[""])[0])
+                self.page(200,json.dumps(data),content_type="application/json; charset=utf-8")
+            except UploadError as exc:
+                self.page(exc.status,json.dumps({"error":str(exc)}),content_type="application/json; charset=utf-8")
+            except (OSError,ValueError,subprocess.SubprocessError):
+                self.page(404,json.dumps({"error":"Folder unavailable or unsafe path."}),content_type="application/json; charset=utf-8")
+            return
+        if self.path not in ("/","/?view=transfers","/?view=updates"): self.send_error(404); return
         if self.path=="/?view=updates":
             self.page(200,json.dumps(update_snapshot()),content_type="application/json; charset=utf-8")
             return
@@ -985,7 +1116,8 @@ class Handler(BaseHTTPRequestHandler):
         actions=[("publish","Sync queue & reconnect","queue"),("disconnect","Disconnect USB","queue"),
                  ("connect","Connect USB","queue"),("direct-start","Direct FTP (auto return)","queue"),
                  ("direct-start-manual","Direct FTP (manual return)","queue"),
-                 ("direct-end","End Direct FTP & reconnect USB","direct"),("shutdown","Shut down Pi","")]
+                 ("direct-browse","Mount USB for web & SMB (manual)","queue"),
+                 ("direct-end","End direct access & reconnect USB","direct"),("shutdown","Shut down Pi","")]
         for action,label,mode in actions:
             matches=not mode or (snapshot["mode"]!="queue" if mode=="direct" else snapshot["mode"]=="queue")
             disabled=busy or not matches or (action.startswith("direct-start") and not snapshot["ftp_configured"])
@@ -994,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
         ftp=snapshot.get("ftp_active")
         ftp_label="Active · port 21 · amigaftp (unencrypted)" if ftp is True else "Inactive · optional legacy transfer" if ftp is False else "Status unavailable"
         drawers="".join(f'<a class="drawer" href="#{target}"><span class="drawer-icon icon-{icon}" aria-hidden="true"></span><span class="drawer-label">{label}</span></a>' for target,icon,label in (
-            ("system","system","System"),("transfers","transfer","Transfers"),("usb","usb","USB control"),("updates","update","Updates"),("activity","activity","Activity")))
+            ("system","system","System"),("transfers","transfer","Transfers"),("files","transfer","Files"),("usb","usb","USB control"),("updates","update","Updates"),("activity","activity","Activity")))
         self.page(200,f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AmigaBridge</title>
 <style>{WORKBENCH_CSS}</style>
 <header class="screenbar">
@@ -1009,13 +1141,13 @@ class Handler(BaseHTTPRequestHandler):
 <div class="window-body"><dl id="usb-status" class="status-grid">{status_rows(snapshot["usb"])}</dl>
 <div class="services"><p><b>SMB</b><br><code>\\\\amigabridge\\incoming</code></p><p><b>FTP</b><br><span id="ftp-state">{safe(ftp_label)}</span></p></div></div></section>
 <section id="usb" class="window" aria-labelledby="usb-title"><header class="titlebar"><h2 id="usb-title">USB management</h2></header><div class="window-body">
-<p class="safety">Complete all file copies and safely eject USB before switching modes, syncing or shutting down. Direct FTP disconnects USB and can overwrite or delete Amiga files.</p>
+<p class="safety">Complete all file copies and safely eject USB before switching modes, syncing or shutting down. Direct access disconnects USB and can overwrite or delete Amiga files.</p>
 <form method="post"><input type="hidden" name="token" value="{TOKEN}"><label class="confirmation"><input type="checkbox" name="confirmed" value="yes" required><span>Transfers finished and USB safely ejected (or disconnected).</span></label><div class="controls">{forms}</div></form>
 <form id="force-sync-form" method="post" {"hidden" if snapshot["mode"]!="queue" else ""}><input type="hidden" name="token" value="{TOKEN}">
 <p id="force-sync-warning"><strong>DANGER:</strong> Skips the safe-eject confirmation. Disconnecting USB while THEA1200 is writing can corrupt files or lose saves. Finish uploads and Amiga writes first.</p>
 <button id="force-publish" class="danger" data-operation data-mode="queue" name="action" value="force-publish" aria-describedby="force-sync-warning" {"disabled" if busy or snapshot["mode"]!="queue" else ""}>DANGER: Force sync &amp; reconnect</button></form>
 {repair_panel(snapshot)}
-<details><summary>About queued and Direct FTP modes</summary><p>Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Auto return reconnects after 60 seconds with no FTP traffic or clients. Manual return is useful for longer sessions. Close your FTP client when uploads finish. End Direct FTP before using THEA1200 again.</p></details>
+<details><summary>About queued and direct modes</summary><p>Normal sync copies queued files without overwriting existing USB files. Direct FTP disconnects USB and gives the FTP account write/delete access to the actual FAT32 drive at /usb. Auto return reconnects after 60 seconds with no FTP traffic or clients. Manual return is useful for longer sessions. Close your FTP client when uploads finish. Manual Direct USB makes the drive available for web browsing and SMB. Close SMB clients and end direct access before using THEA1200 again.</p></details>
 </div></section>
 </div>
 <div class="column">
@@ -1026,11 +1158,20 @@ class Handler(BaseHTTPRequestHandler):
 <p class="note">Files are queued safely, even while USB is connected. Safely eject USB, then select Sync queue &amp; reconnect to copy them onto the drive. Max 4 GiB minus one byte per file.</p>
 <progress id="upload-progress" max="100" value="0" aria-label="Browser upload progress" hidden></progress><p id="upload-status" role="status">Ready to receive files.</p><ul id="upload-results"></ul><noscript>Enable JavaScript to upload files.</noscript>
 </div><div class="transfer-toolbar"><p id="transfer-refresh" class="note">Updated automatically every 5 seconds</p></div><div id="transfer-content" aria-live="polite">{snapshot["html"]}</div></div></section>
+<section id="files" class="window" aria-labelledby="files-title"><header class="titlebar"><h2 id="files-title">Files</h2></header>
+<div class="window-body">
+<div class="file-browser-controls"><button id="browse-incoming" type="button" aria-pressed="true">Incoming SMB</button><button id="browse-usb" type="button" aria-pressed="false" {"disabled" if not snapshot.get("browse_usb") else ""}>Direct USB</button></div>
+<p class="note">Mount the incoming share in your file manager: <code>\\\\amigabridge\\incoming</code> (user amiga).</p>
+<p id="browse-smb-usb" class="note" {"" if snapshot.get("smb_usb") else "hidden"}>Direct share: <code>\\\\amigabridge\\usb</code> (user amiga). Close it before reconnecting THEA1200.</p>
+<p id="browse-location" class="file-name">Incoming SMB /</p><div class="file-browser-controls"><button id="browse-up" type="button" disabled>Up</button><button id="browse-refresh" type="button">Refresh</button></div>
+<p id="browse-status" role="status" class="note">Loading…</p>
+<div class="table-wrap"><table><thead><tr><th>Name</th><th>Size / type</th></tr></thead><tbody id="browse-rows"></tbody></table></div>
+<p class="note">Read-only web listing. Use SMB to copy, rename or delete files. Direct USB requires manual mode; no automatic reconnect while SMB is enabled.</p></div></section>
 {update_panel(busy)}
 <section id="activity" class="window" aria-labelledby="activity-title"><header class="titlebar"><h2 id="activity-title">Activity</h2></header>
 <div class="window-body"><div class="activity-head"><p id="activity-state">{'Operation running' if busy else 'Idle'}</p><a href="/">Refresh</a></div><pre id="activity-log" class="console">{safe(snapshot["activity"])}</pre></div></section>
 </div>
-</div></main>{POLL_SCRIPT.format(nonce=nonce)}{UPDATE_SCRIPT.format(nonce=nonce)}{UPLOAD_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
+</div></main>{POLL_SCRIPT.format(nonce=nonce)}{UPDATE_SCRIPT.format(nonce=nonce)}{UPLOAD_SCRIPT.format(nonce=nonce)}{BROWSE_SCRIPT.format(nonce=nonce)}</html>""",nonce=nonce)
     def upload(self):
         self.close_connection=True
         def respond(code,message):
@@ -1091,7 +1232,7 @@ class Handler(BaseHTTPRequestHandler):
         if not secrets.compare_digest(f.get("token",[""])[0],TOKEN):
             self.send_error(403); return
         action=f.get("action",[""])[0]
-        if action not in ("publish","force-publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-end") and action not in UPDATE_ACTIONS and action not in REPAIR_ACTIONS: self.send_error(400); return
+        if action not in ("publish","force-publish","connect","disconnect","shutdown","direct-start","direct-start-manual","direct-browse","direct-end") and action not in UPDATE_ACTIONS and action not in REPAIR_ACTIONS: self.send_error(400); return
         if action in REPAIR_ACTIONS:
             if f.get("repair_confirmed")!=["yes"] or (action=="repair-skip-backup" and f.get("skip_backup_confirmed")!=["yes"]):
                 self.send_error(403,"Explicit repair confirmation required"); return

@@ -24,6 +24,10 @@ def demo(mode='queue',busy=False,ip='192.168.1.123',state=state):
   return {'html':web.direct_panel(mode,{'phase':'countdown','remaining':43,'message':'No FTP traffic or open sessions; USB returns after 60 seconds of inactivity'})+web.transfer_panel(queue,state),'busy':busy,'usb':'USB: '+('connected (writable)' if mode=='queue' else 'disconnected')+'\nImage: '+('ready' if mode=='queue' else 'mounted for Direct FTP')+'\nMode: '+('USB / queued transfers' if mode=='queue' else 'Direct FTP')+'\nVirtual capacity: 24 GiB\nQueued files: 3\nSD free: 36.2 GiB','activity':'Sync complete: 3 queued files processed.\nUSB connected (writable).','mode':mode,'ftp_configured':True,'lan_ip':ip,'ftp_active':True}
 snap=demo()
 web.live_snapshot=lambda:snap
+def browse_demo(source,path):
+  entries=([{"name":"Games","directory":True,"bytes":0},{"name":"Queued.adf","directory":False,"bytes":901120}] if not path else [{"name":"Space.adf","directory":False,"bytes":901120}]) if source=="incoming" else [{"name":"Disk.adf","directory":False,"bytes":901120}]
+  return {"source":source,"path":path,"entries":entries,"truncated":False}
+web.browse_directory=browse_demo
 record={"state":"updated","installed_sha":"7bb0efd66a775baf6f0cd2147506b82f9c30d800","checked_at":"2026-12-21T19:11:00+00:00","message":"Update installed; storage and files were left untouched."}
 service_state="inactive"
 outage=False
@@ -48,12 +52,19 @@ with patch.object(Path,'read_text',read_text):
   url=f'http://127.0.0.1:{server.server_port}/'
   try:
     with sync_playwright() as p:
-      chrome=shutil.which('google-chrome') or shutil.which('google-chrome-stable')
+      chrome=shutil.which('google-chrome') or shutil.which('google-chrome-stable') or shutil.which('chromium')
       browser=p.chromium.launch(**({'executable_path':chrome} if chrome else {}),args=['--no-sandbox'])
       page=browser.new_page(viewport={'width':1440,'height':1000},device_scale_factor=1)
       errors=[]
       page.on('pageerror', lambda e:errors.append(str(e)))
       page.goto(url)
+      expect(page.locator("#browse-rows")).to_contain_text("Queued.adf")
+      expect(page.locator("#browse-usb")).to_be_disabled()
+      page.locator("#browse-rows button").click()
+      expect(page.locator("#browse-rows")).to_contain_text("Space.adf")
+      expect(page.locator("#browse-location")).to_have_text("Incoming SMB /Games")
+      page.locator("#browse-up").click()
+      expect(page.locator("#browse-rows")).to_contain_text("Queued.adf")
       page.screenshot(path=str(out/'AmigaBridge_Workbench.png'),full_page=True)
       assert page.locator('#lan-ip').inner_text()=='192.168.1.123'
       assert page.locator('#usb-status').inner_text().find('connected (writable)')>=0
@@ -270,6 +281,15 @@ with patch.object(Path,'read_text',read_text):
       snap=demo('queue',False,'192.168.1.147',state)
       expect(page.locator("#repair-form")).to_be_hidden(timeout=12000)
       page.unroute(url,simulate_repair)
+      snap={**demo("direct",False,"192.168.1.147",{}),"browse_usb":True,"smb_usb":True}
+      expect(page.locator("#browse-usb")).to_be_enabled(timeout=12000)
+      expect(page.locator("#browse-smb-usb")).to_be_visible()
+      page.locator("#browse-usb").click()
+      expect(page.locator("#browse-rows")).to_contain_text("Disk.adf")
+      snap=demo("queue",False,"192.168.1.147",{})
+      expect(page.locator("#browse-usb")).to_be_disabled(timeout=12000)
+      expect(page.locator("#browse-rows")).to_be_empty()
+      expect(page.locator("#browse-smb-usb")).to_be_hidden()
       assert not errors,errors
       print('Browser checks passed: original render, current IP, IP refresh, status polling, retained confirmation, mode switches, auto return countdown, anchors, mobile overflow, busy controls, in-place update submission, independent phase refresh, restart recovery, CSRF token renewal, multi-file drop, file selection, upload failure, active and inter-file upload cancellation, upload retry, one-click forced sync, normal checkbox validation, backup-first and explicitly acknowledged no-backup repair, no JS errors.')
       browser.close()
