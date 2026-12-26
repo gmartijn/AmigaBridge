@@ -252,6 +252,33 @@ The last two commands disable FTP and lock its account. The dedicated nftables
 table can also be removed with `sudo nft delete table inet amigabridge_ftp` after
 stopping FTP; never flush the entire firewall.
 
+## Browse files and mount the USB drive over SMB
+
+- Open the dashboard's **Files** window to navigate folders on **Incoming SMB**.
+  The incoming share is always the separate staging area: mount
+  `\\amigabridge\incoming` in Windows Explorer, or
+  `smb://amigabridge.local/incoming` on macOS/Linux. Use the existing
+  Samba user `amiga` and your configured password. Substitute the current
+  Wi-Fi IP shown in the dashboard if hostname resolution fails.
+- To browse the actual FAT32 drive, finish all transfers and safely eject
+  USB from THEA1200 first. Tick the confirmation in USB management and select
+  **Mount USB for web & SMB (manual)**. Wait until Direct USB is active.
+  Select **Direct USB** in Files, or mount `\\amigabridge\usb`
+  (macOS/Linux: `smb://amigabridge.local/usb`). The direct SMB share is
+  created on first use and accepts connections only during this manual mode.
+- The web file browser lists folders and file sizes; use your SMB file manager
+  to copy, rename or delete files. Direct USB changes the actual USB image
+  without a queue copy. FTP continues to use the incoming queue.
+- Finish all writes and close/unmount the direct SMB share from every client,
+  then select **End direct access & reconnect USB** in the dashboard. Samba
+  connections may briefly drop as services restart. There is deliberately no
+  idle auto-return in this mode: THEA1200 and Linux must never own the same
+  writable FAT32 image at the same time. A failed filesystem check leaves USB
+  disconnected for recovery.
+- Manual Direct FTP also permits web browsing of the mounted USB image; the
+  direct SMB share is not enabled in FTP mode, and web browsing is disabled
+  in automatic-return FTP mode.
+
 ## Direct FTP mode (exclusive access, no queue copy)
 
 Normal FTP uploads to `/incoming` and later publishes the queue to USB with
@@ -275,7 +302,7 @@ while the Pi owns the image. No cable needs to be unplugged.
    open FTP files and their current sizes.
 5. Finish all transfers and close the FTP client. In auto-return mode, wait
    for the dashboard countdown; in manual mode, tick the confirmation box
-   and select **End Direct FTP & reconnect USB**. The Pi stops FTP, flushes
+   and select **End direct access & reconnect USB**. The Pi stops FTP, flushes
    and unmounts the image, checks it, reconnects USB and restores the normal
    incoming/sent FTP share. Reconnect your FTP client if needed.
 
