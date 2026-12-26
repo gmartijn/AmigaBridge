@@ -19,6 +19,26 @@ DIRECT_ROOT = pathlib.Path("/srv/amigabridge-direct")
 DIRECT_MOUNT = DIRECT_ROOT / "usb"
 FTP = "amigabridge-ftp.service"
 FTP_USERS = pathlib.Path("/etc/amigabridge/ftp-users")
+SMB_CONF = pathlib.Path("/etc/samba/smb.conf")
+SMB_UNIT = "smbd.service"
+SMB_SHARE = """
+# AmigaBridge managed direct USB share
+[usb]
+   path = /srv/amigabridge-direct/usb
+   valid users = amiga
+   guest ok = no
+   read only = no
+   browseable = yes
+   force user = amiga
+   force group = amiga
+   create mask = 0660
+   directory mask = 0770
+   follow symlinks = no
+   wide links = no
+   root preexec = /usr/local/sbin/amigabridge smb-access
+   root preexec close = yes
+# End AmigaBridge managed direct USB share
+"""
 CONTROLLER_LOCK = pathlib.Path("/run/lock/amigabridge.lock")
 IDLE_STATUS = pathlib.Path("/run/amigabridge-direct-idle.json")
 DIRECT_IDLE_SECONDS = 60
@@ -159,7 +179,109 @@ def direct_start(auto_return=True):
             run("systemctl","start","--no-block",FTP)
         raise
 
+def ensure_direct_smb_share():
+    """Install only the managed share, not a replacement Samba configuration."""
+    if SMB_CONF.is_symlink() or not SMB_CONF.is_file():
+        raise RuntimeError("Samba configuration is unavailable or not a regular file.")
+    original=SMB_CONF.read_text()
+    if SMB_SHARE in original:
+        if len(re.findall(r"^\s*\[usb\]\s*$",original,re.I|re.M))!=1:
+            raise RuntimeError("Duplicate [usb] Samba shares; refusing ambiguous configuration.")
+        return
+    effective=run("testparm","-s",SMB_CONF,stdout=subprocess.PIPE,text=True).stdout
+    if re.search(r"^\s*\[usb\]\s*$",original,re.I|re.M) or re.search(r"^\s*\[usb\]\s*$",effective,re.I|re.M):
+        raise RuntimeError("An unmanaged [usb] Samba share already exists; refusing to replace it.")
+    # Validate the resulting config before replacing the original.
+    st=SMB_CONF.stat()
+    fd,temp=tempfile.mkstemp(prefix=".amigabridge-smb-",dir=SMB_CONF.parent)
+    try:
+        with os.fdopen(fd,"w") as out:
+            os.fchown(out.fileno(),st.st_uid,st.st_gid)
+            os.fchmod(out.fileno(),st.st_mode&0o777)
+            out.write(original.rstrip()+"\n"+SMB_SHARE)
+            out.flush(); os.fsync(out.fileno())
+        rendered=run("testparm","-s",temp,stdout=subprocess.PIPE,text=True).stdout
+        if not re.search(r"^\[usb\]$",rendered,re.I|re.M):
+            raise RuntimeError("Samba did not validate the direct USB share.")
+        os.replace(temp,SMB_CONF)
+        run("sync","-f",SMB_CONF)
+    finally:
+        pathlib.Path(temp).unlink(missing_ok=True)
+
+def direct_browse_start():
+    """Manual exclusive mount, with the authenticated SMB share and web browser."""
+    if direct_active() or DIRTY.exists() or not IMAGE.is_file():
+        raise RuntimeError("USB image is busy or needs recovery before direct browsing.")
+    if direct_device() is not None:
+        raise RuntimeError("USB image already has a loop device; refusing simultaneous access.")
+    run("systemctl","is-active","--quiet",SMB_UNIT)
+    ensure_direct_smb_share()
+    uid=pwd.getpwnam("amiga").pw_uid
+    gid=grp.getgrnam("amiga").gr_gid
+    prepare_direct_mountpoint()
+    paused=[]
+    try:
+        pause_writers(paused)
+        detach()
+        if gadget_owns_image(): raise RuntimeError("USB gadget still owns the image.")
+        session=secrets.token_hex(8)
+        record={"session":session,"auto_return":False,"access":"browse","ready":False}
+        with DIRECT.open("x") as marker:
+            json.dump(record,marker); marker.flush(); os.fsync(marker.fileno())
+        run("sync")
+        dev=loop()
+        check_direct_disk(dev)
+        run("mount","-t","vfat","-o",f"rw,utf8,uid={uid},gid={gid},fmask=0117,dmask=0007,nosuid,nodev,noexec",dev,DIRECT_MOUNT)
+        if not DIRECT_MOUNT.is_mount(): raise RuntimeError("Direct USB mount could not be verified.")
+        # Publish the ready marker atomically only after the mount is verified.
+        record["ready"]=True
+        fd,temp=tempfile.mkstemp(prefix=".direct-ready-",dir=DIRECT.parent)
+        try:
+            with os.fdopen(fd,"w") as out:
+                json.dump(record,out); out.flush(); os.fsync(out.fileno())
+            os.replace(temp,DIRECT); run("sync")
+        finally:
+            pathlib.Path(temp).unlink(missing_ok=True)
+        idle_report(session,"manual","Manual Direct USB mode; close SMB clients before reconnecting.")
+        log("Direct USB ready for web browsing and the authenticated USB SMB share. USB remains disconnected.")
+    finally:
+        # Samba reloads its managed share; FTP stays in incoming-queue mode.
+        restore_writers(paused)
+
+def direct_content_ready(smb_only=False):
+    record=direct_record()
+    if record.get("auto_return") is not False or DIRTY.exists() or gadget_owns_image() or not DIRECT_MOUNT.is_mount():
+        return False
+    if record.get("access")=="browse":
+        if record.get("ready") is not True: return False
+    elif smb_only or record.get("access") not in (None,"ftp"):
+        return False
+    dev=direct_device()
+    if not dev: return False
+    source=run("findmnt","-rn","-o","SOURCE","--mountpoint",DIRECT_MOUNT,stdout=subprocess.PIPE,text=True).stdout.strip()
+    return source==dev
+
 def direct_end(reconnect=True,restart_ftp=True):
+    # Stop Samba before releasing a browse-mode mount, including recovery
+    # after an interrupted session. Existing SMB clients must lose all handles
+    # before the FAT partition is unmounted and exported again.
+    marker=direct_record()
+    paused=False
+    managed=marker.get("access")=="browse"
+    if not marker and DIRECT.exists() and SMB_CONF.is_file():
+        managed=SMB_SHARE in SMB_CONF.read_text()
+    try:
+        if managed:
+            state=subprocess.run(["systemctl","is-active",SMB_UNIT],capture_output=True,text=True).stdout.strip()
+            if state in ("active","activating","reloading","deactivating"):
+                paused=state!="deactivating"
+                run("systemctl","stop",SMB_UNIT)
+        return _direct_end(reconnect,restart_ftp)
+    finally:
+        if paused:
+            run("systemctl","start","--no-block",SMB_UNIT)
+
+def _direct_end(reconnect=True,restart_ftp=True):
     if not DIRECT.exists():
         if DIRECT_MOUNT.is_mount():
             raise RuntimeError("Unexpected direct mount without ownership marker; refuse USB connection.")
@@ -720,7 +842,7 @@ def status():
     print("SD free: %.1f GiB"%(shutil.disk_usage(DATA).free/1024**3))
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-end","direct-repair","repair","direct-watch"])
+    parser.add_argument("command",choices=["publish","boot-sync","connect","disconnect","status","shutdown","stop","direct-start","direct-start-manual","direct-browse","direct-end","direct-repair","repair","direct-watch","smb-access","browse-access"])
     parser.add_argument("--session",default="")
     parser.add_argument("--skip-backup",action="store_true",help="repair or direct-repair only: repair without a new backup (risk of permanent file loss)")
     args=parser.parse_args()
@@ -729,6 +851,14 @@ def main():
     if os.geteuid()!=0: sys.exit("Run using sudo.")
     DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
     if arg=="status": status(); return
+    if arg in ("smb-access","browse-access"):
+        # Samba root preexec and the authenticated web browser are read-only
+        # checks. Deny new access while an exclusive transition is in progress.
+        with CONTROLLER_LOCK.open("a") as guard:
+            fcntl.flock(guard,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            if not direct_content_ready(smb_only=arg=="smb-access"):
+                sys.exit("Direct USB access is unavailable.")
+        return
     if arg=="direct-watch":
         if not re.fullmatch(r"[a-f0-9]{16}",args.session): sys.exit("Invalid Direct FTP session.")
         direct_watch(args.session)
@@ -741,6 +871,7 @@ def main():
         elif arg=="connect": attach()
         elif arg=="direct-start": direct_start()
         elif arg=="direct-start-manual": direct_start(auto_return=False)
+        elif arg=="direct-browse": direct_browse_start()
         elif arg=="direct-end": direct_end()
         elif arg=="direct-repair": direct_repair(skip_backup=args.skip_backup)
         elif arg=="repair": repair(skip_backup=args.skip_backup)
