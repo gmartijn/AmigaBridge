@@ -70,6 +70,65 @@ class DirectTests(unittest.TestCase):
         self.assertLess(events.index(("check","/dev/loop7")),next(i for i,e in enumerate(events) if e[0]=="mount"))
         self.assertEqual(events[-1],("systemctl","start",bridge.FTP))
 
+    def test_manual_browse_mount_and_guard(self):
+        events=[]
+        def execute(*args,**kw):
+            events.append(args)
+            if args[0]=="mount":
+                self.assertFalse(json.loads(self.marker.read_text())["ready"])
+                self.mounted=True
+            return subprocess.CompletedProcess(args,0,"/dev/loop7\n","")
+        with patch.object(bridge,"ensure_direct_smb_share"),patch.object(bridge,"prepare_direct_mountpoint"),patch.object(bridge,"direct_device",return_value=None),patch.object(bridge,"loop",return_value="/dev/loop7"),patch.object(bridge,"check_direct_disk"),patch.object(bridge.pwd,"getpwnam",return_value=Mock(pw_uid=1000)),patch.object(bridge.grp,"getgrnam",return_value=Mock(gr_gid=1000)),patch.object(bridge,"pause_writers",side_effect=lambda paused:events.append(("pause",))),patch.object(bridge,"restore_writers",side_effect=lambda paused:events.append(("restore",))),patch.object(bridge,"detach",side_effect=lambda:events.append(("detach",))),patch.object(bridge,"run",side_effect=execute),patch.object(bridge,"start_direct_watcher") as watcher:
+            bridge.direct_browse_start()
+            watcher.assert_not_called()
+        record=json.loads(self.marker.read_text())
+        self.assertEqual((record["access"],record["auto_return"],record["ready"]),("browse",False,True))
+        self.assertLess(events.index(("detach",)),next(i for i,e in enumerate(events) if e[0]=="mount"))
+        self.assertEqual(events[-1],("restore",))
+        with patch.object(bridge,"direct_device",return_value="/dev/loop7"),patch.object(bridge,"run",side_effect=execute):
+            self.assertTrue(bridge.direct_content_ready(smb_only=True))
+            self.assertTrue(bridge.direct_content_ready())
+            for record in ({"access":"browse","auto_return":False,"ready":False},{"auto_return":True},{}):
+                self.marker.write_text(json.dumps(record))
+                self.assertFalse(bridge.direct_content_ready())
+                self.assertFalse(bridge.direct_content_ready(smb_only=True))
+            self.marker.write_text(json.dumps({"auto_return":False}))
+            self.assertTrue(bridge.direct_content_ready())
+            self.assertFalse(bridge.direct_content_ready(smb_only=True))
+
+    def test_browse_end_stops_smb_before_unmount(self):
+        self.marker.write_text(json.dumps({"access":"browse","auto_return":False,"ready":True}))
+        self.mounted=True
+        events=[]
+        def execute(*args,**kw):
+            events.append(args)
+            if args[0]=="umount": self.mounted=False
+            return subprocess.CompletedProcess(args,0,"/dev/loop7\n","")
+        with patch.object(bridge.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"active\n","")),patch.object(bridge,"direct_device",side_effect=["/dev/loop7",None]),patch.object(bridge,"run",side_effect=execute),patch.object(bridge,"check_direct_disk"),patch.object(bridge,"attach",side_effect=lambda:events.append(("attach",))),patch.object(bridge,"ftp_enabled",return_value=False):
+            bridge.direct_end()
+        self.assertLess(events.index(("systemctl","stop",bridge.SMB_UNIT)),events.index(("umount",self.mount)))
+        self.assertEqual(events[-2:],[("attach",),("systemctl","start","--no-block",bridge.SMB_UNIT)])
+        self.assertFalse(self.marker.exists())
+
+    def test_samba_config_install_preserves_original_and_refuses_collision(self):
+        config=self.root/"smb.conf"
+        original="[global]\n[incoming]\npath = /srv/amigabridge/incoming\n"
+        config.write_text(original)
+        def execute(*args,**kw):
+            if args[0]=="testparm":
+                return subprocess.CompletedProcess(args,0,"[incoming]\n" if args[-1]==config else "[incoming]\n[usb]\n","")
+            return subprocess.CompletedProcess(args,0)
+        with patch.object(bridge,"SMB_CONF",config),patch.object(bridge,"run",side_effect=execute):
+            bridge.ensure_direct_smb_share()
+            installed=config.read_text()
+            self.assertTrue(installed.startswith(original))
+            self.assertIn("root preexec close = yes",installed)
+            bridge.ensure_direct_smb_share()
+            self.assertEqual(config.read_text(),installed)
+            config.write_text(original+"[usb]\npath = /tmp\n")
+            with self.assertRaisesRegex(RuntimeError,"unmanaged"):
+                bridge.ensure_direct_smb_share()
+
     def test_direct_end_unmounts_and_checks_before_attach(self):
         self.marker.touch()
         self.mounted=True
@@ -300,6 +359,32 @@ class DirectTests(unittest.TestCase):
         self.assertIn("allow_writeable_chroot=NO",settings)
 
 class LiveTests(unittest.TestCase):
+    def test_browse_lists_safe_folders_and_enforces_usb_guard(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root=pathlib.Path(tmp)
+            stage=root/"incoming"; stage.mkdir()
+            usb=root/"usb"; usb.mkdir()
+            (stage/"Games").mkdir()
+            (stage/"Games"/"Disk.adf").write_bytes(b"abc")
+            (stage/"Example.txt").write_bytes(b"1234")
+            (stage/"outside").symlink_to(root,target_is_directory=True)
+            (usb/"Save.adf").write_bytes(b"abc")
+            guard=root/"lock"
+            with patch.multiple(web,STAGE=stage,DIRECT_MOUNT=usb,CONTROLLER_LOCK=guard):
+                self.assertEqual([x["name"] for x in web.browse_directory("incoming","")["entries"]],["Games","Example.txt"])
+                self.assertEqual(web.browse_directory("incoming","Games")["entries"],[{"name":"Disk.adf","directory":False,"bytes":3}])
+                for path in ("..","/etc","Games/../","Games//","Games/./"):
+                    with self.assertRaises(web.UploadError): web.browse_directory("incoming",path)
+                with self.assertRaises(OSError): web.browse_directory("incoming","outside")
+                with guard.open("a") as g:
+                    fcntl.flock(g,fcntl.LOCK_EX)
+                    with self.assertRaises(web.UploadError): web.browse_directory("incoming","")
+                with patch.object(web.subprocess,"run",return_value=Mock(returncode=1)):
+                    with self.assertRaises(web.UploadError): web.browse_directory("usb","")
+                with patch.object(web.subprocess,"run",return_value=Mock(returncode=0)):
+                    self.assertEqual(web.browse_directory("usb","")["entries"][0]["name"],"Save.adf")
+
     def test_telemetry_byte_and_file_progress(self):
         with tempfile.TemporaryDirectory() as root:
             path=pathlib.Path(root)/"progress.json"
