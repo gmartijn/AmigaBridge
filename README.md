@@ -327,6 +327,39 @@ the marker, forcibly mount the disk, or format the image. Back up the image
 before investigating any FAT32 errors. Existing installations can obtain both
 features through the application updater; no new SD image is required.
 
+### Recovering from a queued USB FAT32 check failure
+
+If normal **Sync queue & reconnect**, **Force sync & reconnect**, or boot
+sync reports `FAT32 check failed`, USB remains disconnected and queued
+files are retained. The `publish-incomplete` marker intentionally prevents
+reattachment. Do not delete it or reformat the image.
+
+Finish all transfers, keep USB disconnected and power connected, and update
+AmigaBridge using **Check & install now**. Then connect by SSH and run:
+
+```sh
+sudo amigabridge status
+sudo amigabridge repair
+```
+
+The command is available only for an offline queued-mode image with the
+publish-incomplete marker. It creates a separate sparse pre-repair backup
+under `/var/lib/amigabridge/fat32-recovery-*/amiga.img`, flushes it to disk,
+repairs the FAT32 metadata, then retries normal sync. The original controller
+lock is held throughout. The incoming queue is only archived after fresh
+read-only checks pass, and the USB drive is reconnected only after verified
+sync. The backup and repair can take considerable time on a Pi Zero W; the
+Transfers window reports the current phase. Copy the backup to another
+device when possible.
+
+If basic repair succeeds but sync fails (for example, because of insufficient
+space), resolve the reported problem before retrying normal sync. If the
+FAT32 check still fails, preserve the backup and leave USB disconnected.
+Repair can change or truncate damaged files; no repair can guarantee recovery
+of unsaved host-side writes. If you have a separate backup and explicitly
+accept the risk, the opt-in shortcut is `sudo amigabridge repair --skip-backup`.
+It skips the new backup, not the integrity verification.
+
 ### Recovering from a Direct FTP FAT32 check failure
 
 A message such as `Leaving filesystem unchanged` means the read-only check
