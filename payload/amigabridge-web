@@ -104,7 +104,7 @@ FTP_USERS=Path("/etc/amigabridge/ftp-users")
 MAX_SCAN=4000
 MAX_ROWS=50
 PRIVATE_LAN=tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))
-ACTIVE_PHASES={"preparing","checking","creating","copying","verifying","archiving","reconnecting"}
+ACTIVE_PHASES={"preparing","checking","creating","copying","verifying","archiving","reconnecting","backing-up","repairing"}
 
 def safe(value):
     return html.escape(str(value).encode("utf-8","replace").decode("utf-8"))
@@ -273,7 +273,7 @@ def transfer_panel(queue,state):
     phase=state.get("phase","")
     phases={"preparing":"Preparing","checking":"Checking FAT32 / queue","creating":"Creating image",
             "copying":"Copying to USB","verifying":"Verifying filesystem","archiving":"Archiving files",
-            "reconnecting":"Reconnecting USB","complete":"Completed","failed":"Failed","interrupted":"Interrupted"}
+            "reconnecting":"Reconnecting USB","backing-up":"Backing up image","repairing":"Repairing FAT32","complete":"Completed","failed":"Failed","interrupted":"Interrupted"}
     count=state.get("total_files",0)
     done=state.get("done_files",0)
     total=state.get("total_bytes",0)
@@ -291,6 +291,8 @@ def transfer_panel(queue,state):
             sync+=f'<p class="file-current">{safe(current)}<br><span class="note">{size_text(state.get("current_file_bytes",0))} / {size_text(state.get("current_file_size",0))}</span></p>'
         if phase in ("archiving","reconnecting","complete","failed","interrupted"):
             sync+=f'<p class="note">Copied: {state.get("copied_files",0)} • Already present: {state.get("skipped_files",0)} • Archived: {state.get("archived_files",0)}</p>'
+        if phase=="failed" and ("FAT32 check failed" in str(state.get("message","")) or "fsck.vfat" in str(state.get("message",""))):
+            sync+='<p class="note"><strong>Queued USB recovery:</strong> Keep USB disconnected and finish all transfers. Over SSH, run <code>sudo amigabridge repair</code> to back up the offline image, repair it and retry verified sync. Do not remove the recovery marker or force USB online. Direct FTP recovery uses its separate <code>direct-repair</code> command.</p>'
         if state.get("updated"):
             sync+=f'<p class="note">Last sync update: {time.strftime("%H:%M:%S UTC",time.gmtime(state["updated"]))}</p>'
     else:
