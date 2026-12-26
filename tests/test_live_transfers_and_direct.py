@@ -413,6 +413,76 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(request("POST","/","token=bad&action=direct-end&confirmed=yes")[0],403)
 
 
+
+    def test_repair_availability_only_for_offline_queued_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            gadget=root/"gadget"
+            lun=gadget/"functions/mass_storage.usb0/lun.0"
+            lun.mkdir(parents=True)
+            (root/"amiga.img").write_bytes(b"image")
+            with patch.multiple(web,DATA=root,GADGET=gadget,PUBLISH_MOUNT=root/"publish",DIRECT_MOUNT=root/"direct"):
+                self.assertEqual(web.repair_availability("queue"),{"required":False,"available":False})
+                (root/"publish-incomplete").touch()
+                self.assertEqual(web.repair_availability("queue"),{"required":True,"available":True})
+                for mode in ("direct","recovery"):
+                    self.assertEqual(web.repair_availability(mode),{"required":False,"available":False})
+                (gadget/"UDC").write_text("active")
+                self.assertFalse(web.repair_availability("queue")["available"])
+                (gadget/"UDC").write_text("")
+                (lun/"file").write_text("/var/lib/amigabridge/amiga.img")
+                self.assertFalse(web.repair_availability("queue")["available"])
+                (lun/"file").write_text("")
+                with patch.object(pathlib.Path,"is_mount",return_value=True):
+                    self.assertFalse(web.repair_availability("queue")["available"])
+
+    def test_repair_http_requires_explicit_confirmation_and_offline_state(self):
+        server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        def request(action,confirmation="",token=web.TOKEN,host="127.0.0.1:8080"):
+            conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+            try:
+                conn.request("POST","/",f"token={token}&action={action}{confirmation}",
+                             {"Host":host,"Content-Type":"application/x-www-form-urlencoded"})
+                response=conn.getresponse();response.read()
+                return response.status
+            finally:
+                conn.close()
+        ready={"required":True,"available":True}
+        confirmed="&repair_confirmed=yes"
+        both=confirmed+"&skip_backup_confirmed=yes"
+        with patch.object(web,"repair_availability",return_value=ready) as availability,patch.object(web,"progress_state",return_value={}) as progress,patch.object(web,"recent","Idle"),patch.object(web.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"Recovery complete","")) as run:
+            self.assertEqual(request("repair",confirmed,token="bad"),403)
+            self.assertEqual(request("repair",confirmed,host="evil.invalid"),403)
+            self.assertEqual(request("repair","&confirmed=yes"),403)
+            self.assertEqual(request("repair-skip-backup",confirmed),403)
+            self.assertEqual(request("repair-skip-backup","&skip_backup_confirmed=yes"),403)
+            availability.return_value={"required":True,"available":False}
+            self.assertEqual(request("repair",confirmed),409)
+            self.assertEqual(request("repair-skip-backup",both),409)
+            availability.return_value=ready
+            progress.return_value={"phase":"repairing"}
+            self.assertEqual(request("repair",confirmed),409)
+            progress.return_value={}
+            with web.lock:
+                self.assertEqual(request("repair",confirmed),409)
+            run.assert_not_called()
+            # Even if the risk checkbox is checked, the normal button must
+            # never add --skip-backup. Only the distinct danger action does.
+            self.assertEqual(request("repair",both),303)
+            self.assertTrue(web.lock.acquire(timeout=3))
+            web.lock.release()
+            run.assert_called_once_with([web.CMD,"repair"],capture_output=True,text=True,timeout=None)
+            self.assertIn("FAT32 repair (backup first). Completed.",web.recent)
+            run.reset_mock()
+            self.assertEqual(request("repair-skip-backup",both),303)
+            self.assertTrue(web.lock.acquire(timeout=3))
+            web.lock.release()
+            run.assert_called_once_with([web.CMD,"repair","--skip-backup"],capture_output=True,text=True,timeout=None)
+            self.assertIn("FAT32 repair (no new backup). Completed.",web.recent)
+
     def test_force_publish_only_bypasses_confirmation_and_reuses_normal_controller(self):
         server=web.ThreadingHTTPServer(("127.0.0.1",0),web.Handler)
         t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
